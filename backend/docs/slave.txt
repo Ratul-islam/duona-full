@@ -1,0 +1,836 @@
+#include <esp_now.h>
+#include <WiFi.h>
+#include <esp_wifi.h>
+#include <Adafruit_ADS1X15.h>
+#include <Adafruit_NeoPixel.h>
+#include <Preferences.h>
+#include <Wire.h>
+#include <Update.h>
+#include <esp_ota_ops.h>
+#include <mbedtls/sha256.h>
+#include <vector>
+#include <algorithm>
+
+// This firmware's version. Bump it for every release and publish the build on GitHub as `slave-v<this>`:
+// the owner app offers an update when the published version is newer than this.
+#define FW_VERSION "1.2.0"
+
+// Module firmware for Duonamic (a slave). Talks to its board (master.ino) over ESP-NOW.
+// Update both together: the link check (PING from the master, HB back) and pairing need both sides.
+//
+// Pairing mode: hold BOOT 3 s to turn it on (LEDs blink blue), 3 s again to turn it off. It also switches itself off
+// after 5 minutes. Only in pairing mode does a module look for a new board (PAIR_REQ); a board in pairing mode
+// answers (ACK) and shows the module in the owner app, and the module stays in pairing mode, telling that board
+// it's still there, until the owner adds it: then the board sends PAIRED and the module flashes green. Only one
+// module should be in pairing mode at a time; the app says so when there are more.
+// The board it paired with is remembered: after a restart, or if the link drops, it finds that board again by
+// itself (RECONNECT, which only that board answers; no button, and it never shows as a new module).
+// Hold BOOT 10 s to forget the board (red flashes).
+//
+// The module's own button (GPIO 14, to GND): hold it 3 s for pairing mode, the same as BOOT. Keep holding to 7 s to
+// restart (LEDs orange): for when something is stuck. The board is asked to restart too (RESTART_REQ, the same as
+// its own reset button: the game is cleared and the backend told), so everything starts from the beginning. The
+// owner, Wi-Fi, the remembered board and the hole maps are all kept. Board firmware from before RESTART_REQ just
+// ignores it; then only this module restarts.
+//
+// Power saving (the board's SW7 held 5 s): the board sends SLEEP (and repeats it with every PING while it's
+// asleep). The module switches its rings off, stops reading its sensors and slows its CPU to 80 MHz; it keeps
+// answering PING, so the link stays up. WAKE brings it back. Any command that needs it awake (SENSOR:ON, a ring,
+// LED:ALL_ON, an update) wakes it too, so a lost WAKE can never leave a game dark.
+
+// --- DEBUGGING CONFIGURATION ---
+#define DEBUG_MODE 1  // Set to 0 to disable all Serial logs for production
+
+#if DEBUG_MODE
+  #define DBG_PRINT(x) Serial.print(x)
+  #define DBG_PRINTLN(x) Serial.println(x)
+  #define DBG_PRINTF(...) Serial.printf(__VA_ARGS__)
+#else
+  #define DBG_PRINT(x)
+  #define DBG_PRINTLN(x)
+  #define DBG_PRINTF(...)
+#endif
+
+#define BUTTON_PIN 0            // BOOT
+#define RESTART_BUTTON_PIN 14   // the module's own button: pairing mode (3 s) and restart (7 s)
+#define LED_PIN    3
+
+#define PAIR_HOLD_MS   3000    // hold BOOT this long: pairing mode on (or off again)
+#define PAIRING_TIMEOUT_MS (5UL * 60UL * 1000UL)   // pairing mode switches itself off after this
+#define PAIR_KEEPALIVE_MS 1000  // in pairing mode, once a board answered: "still here" this often
+#define PAIR_LOST_MS   5000    // that board stopped answering (its pairing mode ended): look again
+#define PAIR_BLINK_MS  500     // in pairing mode the rings blink blue: this long on, this long off
+#define FORGET_HOLD_MS 10000
+#define RESTART_HOLD_MS 7000   // hold the GPIO 14 button this long: restart the module and its board
+#define LINK_LOST_MS   8000    // no word from the board for this long (it PINGs every 2 s) = link lost
+#define SCAN_WAIT_MS   300     // per channel, waiting for ACK
+#define SCAN_ROUND_PAUSE_MS 1000
+#define STREAM_INTERVAL_MS 100
+// Each reading sent is the average of this many quick ADC samples. A single sample can land on an LED
+// ring's flicker or a burst of electrical noise; averaging a few smooths that out before it reaches the board.
+#define SAMPLES_PER_READING 4
+
+// --- HARDWARE EXPANSION LIMITS ---
+#define MAX_SENSORS 12
+#define LEDS_PER_RING 16
+#define LED_COUNT (MAX_SENSORS * LEDS_PER_RING)
+#define BRIGHTNESS 150
+
+Adafruit_NeoPixel strip(LED_COUNT, LED_PIN, NEO_GRB + NEO_KHZ800);
+
+// Up to 3 ADS1x15 sensor chips. Addresses: 0x48, 0x49, 0x4A
+Adafruit_ADS1015 adsBus[3];
+const uint8_t adsAddrs[3] = {0x48, 0x49, 0x4A};
+bool adsReady[3] = {false, false, false};
+
+// Pin map translation per individual ADS chip
+const int irSensorMap[4] = {0, 1, 2, 3};
+
+// SCANNING: finding the remembered board again (RECONNECT). PAIRING: pairing mode, looking for a board in pairing
+// mode (PAIR_REQ on every channel). PAIR_WAIT: pairing mode, a board answered; waiting for the owner to add us.
+enum DeviceState { UNPAIRED, SCANNING, PAIRING, PAIR_WAIT, PAIRED };
+DeviceState currentState = UNPAIRED;
+
+// --- Pairing mode ---
+unsigned long pairingSince = 0;
+uint8_t pairBoardMac[6];       // the board in pairing mode that answered (PAIR_WAIT)
+bool havePairBoard = false;
+unsigned long lastPairAck = 0;
+unsigned long lastPairReq = 0;
+unsigned long pairBlinkAt = 0;  // when the pairing blink last switched
+bool pairBlinkOn = false;
+
+Preferences prefs;
+uint8_t currentChannel = 1;
+uint8_t masterMac[6];
+bool haveMaster = false;
+uint8_t broadcastMac[] = {0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF};
+unsigned long lastFromMaster = 0;
+// Set once the board has PINGed us. Older board firmware never does; then silence isn't a lost link.
+bool masterPings = false;
+
+// --- Buttons ---
+// Each acts while it's held: pairing mode at PAIR_HOLD_MS, then its long-hold action (BOOT: forget the board;
+// GPIO 14: restart).
+struct HoldButton {
+  uint8_t pin;
+  const char *name;
+  unsigned long longHoldMs;
+  unsigned long pressedAt;
+  bool pressed;
+  bool pairDone;
+  bool longDone;
+};
+HoldButton bootButton = {BUTTON_PIN, "BOOT", FORGET_HOLD_MS, 0, false, false, false};
+HoldButton restartButton = {RESTART_BUTTON_PIN, "Button", RESTART_HOLD_MS, 0, false, false, false};
+
+// Power saving (SLEEP / WAKE from the board)
+#define SLEEP_CPU_MHZ 80     // lowest speed the radio (ESP-NOW) still runs at
+#define AWAKE_CPU_MHZ 240
+bool asleep = false;
+
+// Streaming state
+bool isSensorTroubleshootActive = false;
+unsigned long lastSensorReadTime = 0;
+std::vector<int> activeSensors;
+
+// --- Firmware update (OTA), relayed by the board over ESP-NOW ---
+// OTA:BEGIN:<size>:<sha256 hex>:<version>  -> OTA:READY | OTA:ERR:<why>
+// [0xA5][seq: 4 bytes, little-endian][data]  -> OTA:ACK:<seq> (a repeat of the last chunk is acked again, not rewritten)
+// OTA:END                                    -> OTA:DONE (then restarts into the new firmware) | OTA:ERR:<why>
+// OTA:ABORT                                  -> stops, keeps the old firmware
+#define OTA_FRAME 0xA5
+#define OTA_IDLE_MS 30000   // no chunk for this long: the board gave up, so do we
+struct OtaState {
+  bool active = false;
+  size_t size = 0, written = 0;
+  uint32_t nextSeq = 0;
+  uint8_t expected[32];
+  mbedtls_sha256_context sha;
+  unsigned long lastAt = 0;
+  int shownRings = -1;
+  String version;          // what's being installed (checked after the restart: see reportOtaOutcome)
+} ota;
+
+// Messages arrive on the Wi-Fi task; they're handled in loop(), where it's safe to drive the LEDs.
+struct Incoming {
+  uint8_t mac[6];
+  char data[251];
+  int len;
+};
+QueueHandle_t rxQueue;
+
+// --- VISUAL DEBUGGING / LED CONTROLS ---
+// colour: 'L' red (left hand), 'R' blue (right hand), anything else green. Same colours as the player app.
+void triggerHoleRing(int targetRing, char colour = 0) {
+  if (targetRing >= 0 && targetRing < MAX_SENSORS) {
+    uint32_t c = colour == 'L' ? strip.Color(255, 30, 0) : colour == 'R' ? strip.Color(0, 90, 255) : strip.Color(0, 255, 0);
+    strip.clear();
+    int startPixel = targetRing * LEDS_PER_RING;
+    for (int i = 0; i < LEDS_PER_RING; i++) strip.setPixelColor(startPixel + i, c);
+    strip.show();
+    DBG_PRINTF("[LED] Triggered Ring Index: %d %c\n", targetRing, colour ? colour : ' ');
+  } else {
+    DBG_PRINTF("[LED ERROR] Ring Index %d out of bounds!\n", targetRing);
+  }
+}
+
+// Every LED on at once draws a lot of current: all 192 in full white at BRIGHTNESS 150 is about 7 A, more than the
+// supply gives. The voltage sags, the module browns out and restarts (dropping out of pairing mode), and the LEDs
+// can stay latched white. So a fill of every LED never asks for more than one full colour channel per LED
+// (r + g + b <= 255, about 2.3 A: the same as the pairing blue). White becomes a dimmer white, colours keep their hue.
+#define FILL_MAX_SUM 255
+void fillAll(uint8_t r, uint8_t g, uint8_t b) {
+  uint16_t sum = (uint16_t)r + g + b;
+  if (sum > FILL_MAX_SUM) {
+    r = (uint16_t)r * FILL_MAX_SUM / sum;
+    g = (uint16_t)g * FILL_MAX_SUM / sum;
+    b = (uint16_t)b * FILL_MAX_SUM / sum;
+  }
+  for (int i = 0; i < LED_COUNT; i++) strip.setPixelColor(i, strip.Color(r, g, b));
+  strip.show();
+}
+
+void ledOff() {
+  fillAll(0, 0, 0);
+  DBG_PRINTLN("[LED] All LEDs turned OFF.");
+}
+
+void flashColor(uint8_t r, uint8_t g, uint8_t b, int count) {
+  for (int c = 0; c < count; c++) {
+    fillAll(r, g, b);
+    delay(200);
+    fillAll(0, 0, 0);
+    delay(200);
+  }
+}
+
+// --- Remembered board ---
+void saveMaster() {
+  prefs.putBytes("master", masterMac, 6);
+  prefs.putUChar("chan", currentChannel);
+  haveMaster = true;
+}
+
+bool isPairing() { return currentState == PAIRING || currentState == PAIR_WAIT; }
+
+// Forgets the board that answered in pairing mode (unless it's the remembered board, which stays a peer).
+void dropPairBoard() {
+  if (havePairBoard && !(haveMaster && memcmp(pairBoardMac, masterMac, 6) == 0) && esp_now_is_peer_exist(pairBoardMac))
+    esp_now_del_peer(pairBoardMac);
+  havePairBoard = false;
+}
+
+void forgetMaster() {
+  if (haveMaster && esp_now_is_peer_exist(masterMac)) esp_now_del_peer(masterMac);
+  prefs.remove("master");
+  prefs.remove("chan");
+  haveMaster = false;
+  dropPairBoard();
+  isSensorTroubleshootActive = false;
+  currentState = UNPAIRED;
+}
+
+void loadMaster() {
+  if (prefs.getBytesLength("master") == 6) {
+    prefs.getBytes("master", masterMac, 6);
+    currentChannel = prefs.getUChar("chan", 1);
+    if (currentChannel < 1 || currentChannel > 13) currentChannel = 1;
+    haveMaster = true;
+  }
+}
+
+void addMasterPeer() {
+  if (esp_now_is_peer_exist(masterMac)) return;
+  esp_now_peer_info_t peerInfo = {};
+  memcpy(peerInfo.peer_addr, masterMac, 6);
+  peerInfo.channel = 0;
+  peerInfo.encrypt = false;
+  esp_now_add_peer(&peerInfo);
+  DBG_PRINTLN("[ESP-NOW] Master MAC registered as peer.");
+}
+
+void setChannel(uint8_t ch) {
+  esp_wifi_set_promiscuous(true);
+  esp_wifi_set_channel(ch, WIFI_SECOND_CHAN_NONE);
+  esp_wifi_set_promiscuous(false);
+}
+
+void sendToMaster(const String &msg) {
+  esp_now_send(masterMac, (const uint8_t *)msg.c_str(), msg.length());
+}
+
+// Finds the remembered board again (no LEDs, so a reconnect during a game doesn't flash the wall).
+void startScan() {
+  currentState = SCANNING;
+  isSensorTroubleshootActive = false;
+  addMasterPeer();
+  DBG_PRINTF("[STATE] SCANNING (reconnect) from channel %d.\n", currentChannel);
+}
+
+// Pairing mode on: look for a board in pairing mode (LEDs blink blue). Leaves the current board, if any, until it ends.
+void startPairing() {
+  currentState = PAIRING;
+  pairingSince = millis();
+  dropPairBoard();
+  isSensorTroubleshootActive = false;
+  currentChannel = 1;
+  fillAll(0, 0, 255);
+  pairBlinkOn = true;
+  pairBlinkAt = millis();
+  DBG_PRINTLN("[STATE] PAIRING mode ON: looking for a board in pairing mode (hold BOOT 3 s to stop).");
+}
+
+// In pairing mode (looking for a board, or waiting to be added): the rings blink blue, PAIR_BLINK_MS on and off.
+// Called from the loop and from its waits, so the blink keeps its pace while scanning channels.
+void pairingBlink() {
+  if (!isPairing() || millis() - pairBlinkAt < PAIR_BLINK_MS) return;
+  pairBlinkAt = millis();
+  pairBlinkOn = !pairBlinkOn;
+  fillAll(0, 0, pairBlinkOn ? 255 : 0);
+}
+
+// Pairing mode off without being added: back to the remembered board, or wait unpaired.
+void stopPairing(const char *why) {
+  DBG_PRINTF("[STATE] PAIRING mode OFF (%s).\n", why);
+  dropPairBoard();
+  ledOff();
+  if (haveMaster) startScan();
+  else currentState = UNPAIRED;
+}
+
+// The owner added us on the board that answered: it's our board now.
+void finishPairing() {
+  if (haveMaster && memcmp(masterMac, pairBoardMac, 6) != 0 && esp_now_is_peer_exist(masterMac)) esp_now_del_peer(masterMac);
+  memcpy(masterMac, pairBoardMac, 6);
+  havePairBoard = false;
+  addMasterPeer();
+  saveMaster();
+  currentState = PAIRED;
+  lastFromMaster = millis();
+  DBG_PRINTF("[STATE] Added to the board on channel %d. State -> PAIRED.\n", currentChannel);
+  flashColor(0, 255, 0, 3);   // the board waits ~2 s before sending settings
+  sendToMaster("VER:" FW_VERSION);
+}
+
+// --- ESP-NOW CALLBACK (Wi-Fi task: copy only) ---
+void OnDataRecv(const esp_now_recv_info *info, const uint8_t *incomingData, int len) {
+  Incoming m;
+  memcpy(m.mac, info->src_addr, 6);
+  m.len = len > 250 ? 250 : len;
+  memcpy(m.data, incomingData, m.len);
+  m.data[m.len] = 0;
+  xQueueSend(rxQueue, &m, 0);
+}
+
+// "SYNC:0,1,5": which sensors to read. Anything that isn't a sensor number is skipped.
+void applySync(const String &layoutStr) {
+  activeSensors.clear();
+  int start = 0;
+  while (start < (int)layoutStr.length()) {
+    int comma = layoutStr.indexOf(',', start);
+    String v = (comma == -1) ? layoutStr.substring(start) : layoutStr.substring(start, comma);
+    v.trim();
+    if (v.length() && isDigit(v[0])) {
+      int n = v.toInt();
+      if (n >= 0 && n < MAX_SENSORS && std::find(activeSensors.begin(), activeSensors.end(), n) == activeSensors.end())
+        activeSensors.push_back(n);
+    }
+    if (comma == -1) break;
+    start = comma + 1;
+  }
+  DBG_PRINT("[SYNC] Layout updated. Tracking sensors: ");
+  for (int s : activeSensors) { DBG_PRINT(String(s) + " "); }
+  DBG_PRINTLN();
+}
+
+// ---------- Firmware update (OTA) ----------
+void otaStop() {
+  if (ota.active) Update.abort();
+  if (ota.active) mbedtls_sha256_free(&ota.sha);
+  ota.active = false;
+  ota.shownRings = -1;
+  ledOff();
+}
+
+// Progress on the module's own rings: one more ring lights (blue) per twelfth of the update.
+void otaShowProgress() {
+  int rings = ota.size ? (int)((uint64_t)ota.written * MAX_SENSORS / ota.size) : 0;
+  if (rings == ota.shownRings) return;
+  ota.shownRings = rings;
+  strip.clear();
+  for (int r = 0; r < rings; r++)
+    for (int i = 0; i < LEDS_PER_RING; i++) strip.setPixelColor(r * LEDS_PER_RING + i, strip.Color(0, 40, 255));
+  strip.show();
+}
+
+bool hexToBytes(const String &hex, uint8_t *out, size_t n) {
+  if (hex.length() != n * 2) return false;
+  for (size_t i = 0; i < n; i++) {
+    char *end;
+    char pair[3] = {hex[i * 2], hex[i * 2 + 1], 0};
+    out[i] = (uint8_t)strtoul(pair, &end, 16);
+    if (*end) return false;
+  }
+  return true;
+}
+
+// OTA:BEGIN:<size>:<sha256>:<version>
+void otaBegin(const String &args) {
+  int c1 = args.indexOf(':');
+  int c2 = args.indexOf(':', c1 + 1);
+  long size = args.substring(0, c1).toInt();
+  String sha = args.substring(c1 + 1, c2 < 0 ? args.length() : c2);
+  if (c1 <= 0 || size <= 0 || !hexToBytes(sha, ota.expected, 32)) { sendToMaster("OTA:ERR:args"); return; }
+  if (ota.active) otaStop();
+  isSensorTroubleshootActive = false;
+  if (!Update.begin(size)) {
+    DBG_PRINTF("[OTA] Update.begin failed (%d bytes): %s\n", (int)size, Update.errorString());
+    sendToMaster("OTA:ERR:space");
+    return;
+  }
+  ota.active = true;
+  ota.size = size;
+  ota.written = 0;
+  ota.nextSeq = 0;
+  ota.lastAt = millis();
+  mbedtls_sha256_init(&ota.sha);
+  mbedtls_sha256_starts(&ota.sha, 0);
+  ota.version = c2 > 0 ? args.substring(c2 + 1) : "";
+  DBG_PRINTF("[OTA] Receiving %s (%d bytes)\n", ota.version.length() ? ota.version.c_str() : "?", (int)size);
+  otaShowProgress();
+  sendToMaster("OTA:READY");
+}
+
+void otaChunk(const uint8_t *data, int len) {
+  if (!ota.active) { sendToMaster("OTA:ERR:not_ready"); return; }
+  uint32_t seq = data[1] | (data[2] << 8) | (data[3] << 16) | ((uint32_t)data[4] << 24);
+  const uint8_t *payload = data + 5;
+  size_t n = len - 5;
+  ota.lastAt = millis();
+  if (seq + 1 == ota.nextSeq) { sendToMaster("OTA:ACK:" + String(seq)); return; }   // our ack was lost: it resent
+  if (seq != ota.nextSeq) { sendToMaster("OTA:ERR:seq"); otaStop(); return; }
+  if (ota.written + n > ota.size || Update.write((uint8_t *)payload, n) != n) {
+    DBG_PRINTF("[OTA] Write failed: %s\n", Update.errorString());
+    sendToMaster("OTA:ERR:write");
+    otaStop();
+    return;
+  }
+  mbedtls_sha256_update(&ota.sha, payload, n);
+  ota.written += n;
+  ota.nextSeq++;
+  sendToMaster("OTA:ACK:" + String(seq));
+  otaShowProgress();
+}
+
+void otaEnd() {
+  if (!ota.active) { sendToMaster("OTA:ERR:not_ready"); return; }
+  uint8_t got[32];
+  mbedtls_sha256_finish(&ota.sha, got);
+  if (ota.written != ota.size) { sendToMaster("OTA:ERR:size"); otaStop(); return; }
+  if (memcmp(got, ota.expected, 32) != 0) { sendToMaster("OTA:ERR:checksum"); otaStop(); return; }
+  if (!Update.end(true)) {
+    DBG_PRINTF("[OTA] Update.end failed: %s\n", Update.errorString());
+    sendToMaster("OTA:ERR:install");
+    otaStop();
+    return;
+  }
+  DBG_PRINTLN("[OTA] Installed - restarting.");
+  if (ota.version.length()) prefs.putString("otaWant", ota.version);
+  sendToMaster("OTA:DONE");
+  flashColor(0, 255, 0, 2);
+  delay(200);
+  ESP.restart();
+}
+
+// Back with the board after restarting into an update: if the version installed isn't the one running, say why
+// (the board tells the owner app). rolled_back: the new firmware didn't start; old_version: it reports another.
+void reportOtaOutcome() {
+  String want = prefs.getString("otaWant", "");
+  if (want.length() == 0) return;
+  prefs.remove("otaWant");
+  if (want == FW_VERSION) return;
+  const char *why = esp_ota_get_last_invalid_partition() != nullptr ? "rolled_back" : "old_version";
+  DBG_PRINTF("[OTA] Installed %s but running %s (%s).\n", want.c_str(), FW_VERSION, why);
+  sendToMaster(String("OTA:FAILED:") + why + ":" + want + ":" + FW_VERSION);
+}
+
+void goToSleep() {
+  if (asleep) return;   // the board repeats SLEEP with every PING
+  asleep = true;
+  isSensorTroubleshootActive = false;
+  ledOff();
+  setCpuFrequencyMhz(SLEEP_CPU_MHZ);
+  DBG_PRINTF("[POWER] ===== SLEEP: rings off, sensors off, CPU %d MHz (link kept) =====\n", getCpuFrequencyMhz());
+}
+
+void wakeUp(const char *why) {
+  if (!asleep) return;
+  setCpuFrequencyMhz(AWAKE_CPU_MHZ);
+  asleep = false;
+  DBG_PRINTF("[POWER] ===== AWAKE (%s): CPU %d MHz =====\n", why, getCpuFrequencyMhz());
+}
+
+void handleMessage(const Incoming &m) {
+  bool fromMaster = haveMaster && memcmp(m.mac, masterMac, 6) == 0;
+
+  // Update chunks are binary (they can contain zeros), so they're handled before reading the message as text.
+  if (m.len > 5 && (uint8_t)m.data[0] == OTA_FRAME) {
+    if (currentState == PAIRED && fromMaster) {
+      lastFromMaster = millis();
+      otaChunk((const uint8_t *)m.data, m.len);
+    }
+    return;
+  }
+  String msg = String(m.data);
+
+  // Reconnecting: only the remembered board's answer.
+  if (currentState == SCANNING) {
+    if (!fromMaster || (msg != "ACK" && msg != "PAIRED")) return;
+    setChannel(currentChannel);
+    currentState = PAIRED;
+    lastFromMaster = millis();
+    DBG_PRINTF("[STATE] Reconnected on channel %d. State -> PAIRED.\n", currentChannel);
+    wakeUp("reconnected");   // if the board is still asleep it says so again within 2 s
+    sendToMaster("VER:" FW_VERSION);
+    reportOtaOutcome();
+    return;
+  }
+
+  // Pairing mode: the first board in pairing mode that answers; stay on its channel and wait to be added.
+  if (currentState == PAIRING) {
+    if (msg != "ACK" && msg != "PAIRED") return;
+    memcpy(pairBoardMac, m.mac, 6);
+    havePairBoard = true;
+    setChannel(currentChannel);
+    if (!esp_now_is_peer_exist(pairBoardMac)) {
+      esp_now_peer_info_t peerInfo = {};
+      memcpy(peerInfo.peer_addr, pairBoardMac, 6);
+      peerInfo.channel = 0;
+      peerInfo.encrypt = false;
+      esp_now_add_peer(&peerInfo);
+    }
+    currentState = PAIR_WAIT;
+    lastPairAck = millis();
+    DBG_PRINTF("[PAIR] A board answered on channel %d - waiting for the owner to add this module.\n", currentChannel);
+    if (msg == "PAIRED") finishPairing();   // it's already this board's module
+    return;
+  }
+  if (currentState == PAIR_WAIT) {
+    if (!havePairBoard || memcmp(m.mac, pairBoardMac, 6) != 0) return;
+    if (msg == "ACK") {
+      lastPairAck = millis();
+    } else if (msg == "PAIRED") {
+      finishPairing();
+    } else if (msg == "LED:ALL_ON") {
+      // "Blink to identify" in the owner app: white against the pairing blue (dimmed by fillAll, see FILL_MAX_SUM).
+      lastPairAck = millis();
+      flashColor(255, 255, 255, 3);
+      fillAll(0, 0, 255);
+      pairBlinkOn = true;
+      pairBlinkAt = millis();
+    }
+    return;
+  }
+
+  if (currentState != PAIRED || !fromMaster) return;
+  lastFromMaster = millis();
+
+  if (!(asleep && (msg == "PING" || msg == "SLEEP"))) DBG_PRINTF("[ESP-NOW RECV] %s\n", msg.c_str());
+  // Commands that need the module awake wake it first.
+  if (asleep && (msg == "SENSOR:ON" || msg == "LED:ALL_ON" || msg.startsWith("OTA:BEGIN:") ||
+                 (msg.startsWith("LED:") && msg != "LED:-1"))) wakeUp(msg.c_str());
+  if (msg == "SLEEP") {
+    goToSleep();
+  } else if (msg == "WAKE") {
+    if (asleep) wakeUp("WAKE"); else DBG_PRINTLN("[POWER] WAKE (already awake)");
+  } else if (msg == "PING") {
+    masterPings = true;
+    sendToMaster("HB");
+  } else if (msg == "VER?") {
+    sendToMaster("VER:" FW_VERSION);
+  } else if (msg.startsWith("OTA:BEGIN:")) {
+    otaBegin(msg.substring(10));
+  } else if (msg == "OTA:END") {
+    otaEnd();
+  } else if (msg == "OTA:ABORT") {
+    DBG_PRINTLN("[OTA] Cancelled by the board.");
+    otaStop();
+  } else if (ota.active) {
+    // Mid-update: sensors, LEDs and layout wait until it's done (or cancelled).
+  } else if (msg == "ACK" || msg == "PAIRED") {
+    // duplicate pairing / reconnect answer
+  } else if (msg == "UNPAIR") {
+    DBG_PRINTLN("[CMD] Removed from the board - forgetting it.");
+    wakeUp("unpaired");
+    ledOff();
+    forgetMaster();
+    flashColor(255, 120, 0, 2);
+  } else if (msg.startsWith("SYNC:")) {
+    applySync(msg.substring(5));
+  } else if (msg == "LED:ALL_ON") {
+    DBG_PRINTLN("[CMD] LED:ALL_ON executed.");
+    fillAll(0, 255, 0);
+  } else if (msg == "SENSOR:ON") {
+    DBG_PRINTLN("[CMD] Real-time sensor streaming ENABLED.");
+    isSensorTroubleshootActive = true;
+  } else if (msg == "SENSOR:OFF") {
+    DBG_PRINTLN("[CMD] Real-time sensor streaming DISABLED.");
+    isSensorTroubleshootActive = false;
+  } else if (msg.startsWith("LED:")) {
+    // LED:-1 | LED:<ring> | LED:<ring>:L | LED:<ring>:R
+    String val = msg.substring(4);
+    if (val == "-1") {
+      ledOff();
+    } else {
+      int colon = val.indexOf(':');
+      char colour = (colon > 0 && colon + 1 < (int)val.length()) ? val[colon + 1] : 0;
+      triggerHoleRing(val.toInt(), colour);
+    }
+  }
+}
+
+void setup() {
+  Serial.begin(115200);
+  delay(1000); // Give serial monitor time to attach
+  DBG_PRINTLN("\n==================================");
+  DBG_PRINTLN("   SLAVE NODE BOOT SEQUENCE       ");
+  DBG_PRINTLN("==================================");
+
+  pinMode(BUTTON_PIN, INPUT_PULLUP);
+  pinMode(RESTART_BUTTON_PIN, INPUT_PULLUP);   // the button pulls it to GND
+  prefs.begin("module", false);
+
+  Wire.begin(8, 9);
+  Wire.setClock(100000);
+  DBG_PRINTLN("[HARDWARE] I2C Bus initialized on Pins 8/9.");
+
+  strip.begin();
+  strip.show();
+  strip.setBrightness(BRIGHTNESS);
+  DBG_PRINTF("[HARDWARE] NeoPixel initialized. Max LEDs: %d\n", LED_COUNT);
+
+  // Initialize up to 3 I2C ADS modules
+  int activeAdsCount = 0;
+  for (int i = 0; i < 3; i++) {
+    if (adsBus[i].begin(adsAddrs[i], &Wire)) {
+      adsBus[i].setGain(GAIN_ONE);
+      adsBus[i].setDataRate(RATE_ADS1015_3300SPS);   // fastest: several samples per reading still fit in a frame
+      adsReady[i] = true;
+      activeAdsCount++;
+      DBG_PRINTF("[I2C] SUCCESS: ADS Module %d detected at 0x%X\n", i, adsAddrs[i]);
+    } else {
+      DBG_PRINTF("[I2C] WARNING: ADS Module %d at 0x%X NOT FOUND (its 4 sensors won't report).\n", i, adsAddrs[i]);
+    }
+  }
+
+  if (activeAdsCount == 0) {
+    DBG_PRINTLN("[CRITICAL ERROR] No ADS modules found! Check wiring.");
+    flashColor(255, 0, 0, 5); // Flash Red 5 times to show hardware error
+  }
+
+  rxQueue = xQueueCreate(16, sizeof(Incoming));
+
+  WiFi.mode(WIFI_STA);
+  WiFi.disconnect();
+
+  if (esp_now_init() != ESP_OK) {
+    DBG_PRINTLN("[CRITICAL ERROR] ESP-NOW Initialization Failed! Restarting.");
+    delay(1000);
+    ESP.restart();
+  }
+  DBG_PRINTLN("[WIFI] ESP-NOW Initialized Successfully.");
+
+  esp_now_register_recv_cb(OnDataRecv);
+
+  esp_now_peer_info_t peerInfo = {};
+  memcpy(peerInfo.peer_addr, broadcastMac, 6);
+  peerInfo.channel = 0;
+  peerInfo.encrypt = false;
+  esp_now_add_peer(&peerInfo);
+
+  loadMaster();
+  if (haveMaster) {
+    DBG_PRINTLN("[STATE] Paired before - reconnecting to that board.");
+    startScan();
+  } else {
+    DBG_PRINTLN("[STATE] UNPAIRED. Hold BOOT for 3s to turn pairing mode on.");
+  }
+}
+
+// The GPIO 14 button held 7 s: restart this module, and ask its board to restart as well (it clears the game and
+// tells the backend, as its own reset button does). Nothing saved is lost.
+void restartFromButton() {
+  DBG_PRINTLN("[INPUT] 7-Second Hold: restarting (the board too, if it's linked).");
+  if (currentState == PAIRED && haveMaster) {
+    sendToMaster("RESTART_REQ");
+    DBG_PRINTLN("[RESET] Asked the board to restart.");
+  }
+  flashColor(255, 80, 0, 2);   // orange, ~0.8 s, which also lets the ESP-NOW message go out
+  fillAll(0, 0, 0);
+  DBG_PRINTLN("[RESET] Restarting now.");
+  Serial.flush();
+  ESP.restart();
+}
+
+void handleHoldButton(HoldButton &b) {
+  if (digitalRead(b.pin) == LOW) {
+    if (!b.pressed) {
+      b.pressed = true;
+      b.pressedAt = millis();
+      b.pairDone = false;
+      b.longDone = false;
+      DBG_PRINTF("[INPUT] %s pressed. Timer started...\n", b.name);
+      return;
+    }
+    unsigned long held = millis() - b.pressedAt;
+    if (!b.pairDone && held >= PAIR_HOLD_MS) {
+      b.pairDone = true;
+      DBG_PRINTF("[INPUT] %s 3-Second Hold: pairing mode on/off.\n", b.name);
+      if (isPairing()) stopPairing("button");
+      else startPairing();
+    }
+    if (!b.longDone && held >= b.longHoldMs) {
+      b.longDone = true;
+      if (b.pin == RESTART_BUTTON_PIN) {
+        restartFromButton();
+      } else {
+        DBG_PRINTLN("[INPUT] 10-Second Hold: forgetting the board.");
+        forgetMaster();
+        flashColor(255, 0, 0, 3);
+      }
+    }
+  } else {
+    if (b.pressed && !b.pairDone) DBG_PRINTF("[INPUT] %s released early. Hold aborted.\n", b.name);
+    b.pressed = false;
+  }
+}
+
+void handleButton() {
+  handleHoldButton(bootButton);
+  handleHoldButton(restartButton);
+}
+
+void drainMessages() {
+  Incoming m;
+  while (xQueueReceive(rxQueue, &m, 0) == pdTRUE) handleMessage(m);
+}
+
+void streamSensors() {
+  if (!isSensorTroubleshootActive || millis() - lastSensorReadTime < STREAM_INTERVAL_MS) return;
+  lastSensorReadTime = millis();
+
+  String dataMsg = "DATA:";
+  bool dataAdded = false;
+  for (int targetIdx : activeSensors) {
+    int chipIdx = targetIdx / 4;
+    int pinIdx = targetIdx % 4;
+    // A sensor on a missing chip isn't reported at all: a made-up 0 would read as "covered".
+    if (chipIdx > 2 || !adsReady[chipIdx]) continue;
+    long sum = 0;
+    for (int k = 0; k < SAMPLES_PER_READING; k++) sum += adsBus[chipIdx].readADC_SingleEnded(irSensorMap[pinIdx]);
+    int val = sum / SAMPLES_PER_READING;
+    if (dataAdded) dataMsg += ",";
+    dataMsg += String(targetIdx) + ":" + String(val);
+    dataAdded = true;
+  }
+  if (dataAdded) sendToMaster(dataMsg);
+}
+
+void loop() {
+  handleButton();
+  drainMessages();
+  pairingBlink();
+
+  if (currentState == UNPAIRED) {
+    delay(20);
+  }
+  else if (currentState == SCANNING || currentState == PAIRING) {
+    DeviceState scanning = currentState;
+    if (scanning == PAIRING && millis() - pairingSince > PAIRING_TIMEOUT_MS) {
+      stopPairing("timed out");
+      return;
+    }
+    setChannel(currentChannel);
+    if (scanning == PAIRING) {
+      // Any board in pairing mode may answer.
+      esp_now_send(broadcastMac, (const uint8_t *)"PAIR_REQ", 8);
+    } else {
+      // Only the remembered board, and only RECONNECT: PAIR_REQ means "I'm in pairing mode" (BOOT held 3 s), so a
+      // module the board no longer has (removed in the app while this module was off, or the board was reset)
+      // would show up as a new module whenever the board's pairing is on, without anyone pressing its button.
+      esp_now_send(masterMac, (const uint8_t *)"RECONNECT", 9);
+    }
+    DBG_PRINTF("[SCAN] %s on channel %d...\n", scanning == PAIRING ? "PAIR_REQ" : "RECONNECT", currentChannel);
+
+    unsigned long startWait = millis();
+    while (millis() - startWait < SCAN_WAIT_MS && currentState == scanning) {
+      drainMessages();
+      handleButton();
+      pairingBlink();
+      delay(10);
+    }
+
+    if (currentState == scanning) {
+      currentChannel++;
+      if (currentChannel > 13) {
+        currentChannel = 1;
+        // A full round without an answer: the board may be off. Keep trying, without flooding the air.
+        unsigned long pauseStart = millis();
+        while (millis() - pauseStart < SCAN_ROUND_PAUSE_MS && currentState == scanning) {
+          drainMessages();
+          handleButton();
+          pairingBlink();
+          delay(20);
+        }
+      }
+    }
+  }
+  else if (currentState == PAIR_WAIT) {
+    if (millis() - pairingSince > PAIRING_TIMEOUT_MS) {
+      stopPairing("timed out");
+      return;
+    }
+    // The board left pairing mode (or went away) without adding us: look again.
+    if (millis() - lastPairAck > PAIR_LOST_MS) {
+      DBG_PRINTLN("[PAIR] The board stopped answering - looking again.");
+      dropPairBoard();
+      currentState = PAIRING;
+      currentChannel = 1;
+      return;
+    }
+    // Still in pairing mode: the board counts the modules that say so, to tell the owner if there's more than one.
+    if (millis() - lastPairReq >= PAIR_KEEPALIVE_MS) {
+      lastPairReq = millis();
+      esp_now_send(pairBoardMac, (const uint8_t *)"PAIR_REQ", 8);
+    }
+    delay(10);
+  }
+  else if (currentState == PAIRED) {
+    // The board went quiet (restarted, moved Wi-Fi channel, out of range): find it again.
+    if (masterPings && millis() - lastFromMaster > LINK_LOST_MS) {
+      DBG_PRINTLN("[LINK] Lost the board - reconnecting.");
+      startScan();
+      return;
+    }
+
+    if (ota.active && millis() - ota.lastAt > OTA_IDLE_MS) {
+      DBG_PRINTLN("[OTA] The board stopped sending - keeping the old firmware.");
+      otaStop();
+    }
+
+    streamSensors();
+
+    if (Serial.available()) {
+      String input = Serial.readStringUntil('\n'); input.trim();
+      if (input.length() > 0) {
+        DBG_PRINTF("[DEBUG INPUT] Processing manual serial command: %s\n", input.c_str());
+        if (input == "sleep") { goToSleep(); return; }
+        if (input == "wake") { wakeUp("serial"); return; }
+        int debugNum = input.toInt();
+        if (debugNum >= 0 && debugNum < MAX_SENSORS && isDigit(input[0])) triggerHoleRing(debugNum);
+        else sendToMaster(input);
+      }
+    }
+  }
+}

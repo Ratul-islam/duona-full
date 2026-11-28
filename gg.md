@@ -1,0 +1,3 @@
+in msterboard mcp 23017is being used  gpb0 to gpb7 is assigned as d0-d7, gpa7 and gp6 is being iused as d8 and d9, sw1-sw5 is assigned for d0-d04, sw6(start/stop) is d5, sw8(reset) assigned for d8, sw7 (pow_manual) assigned for d6, buzzer is assigned for d7. sw1-sw6 doesnt has a purpsose right now, start/stop for pausing and and resuming the game. and pow_manual should turn all led off and enter into power saving mode. it should be pressed for 5s to go into the mode and again 5s to turn it on.
+
+i have attached a pdf on the root analyze it and make a md on how much is done and what are left. and finish the work.. these should be on master code .... update it and let me know . if there is  any question ask me away

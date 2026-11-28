@@ -1,0 +1,4 @@
+<manifest xmlns:android="http://schemas.android.com/apk/res/android">
+  <!-- Flashing boards over a USB cable. Optional, so the app still installs on phones without USB host support. -->
+  <uses-feature android:name="android.hardware.usb.host" android:required="false" />
+</manifest>

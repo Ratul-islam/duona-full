@@ -1,0 +1,54 @@
+# Monorepo: backend/, ownerApp/, user/. Each project also has its own .gitignore;
+# this file covers all of them so nothing slips through.
+
+# Dependencies
+node_modules/
+
+# Secrets and environment (commit .env.example files instead)
+.env
+.env.*
+!.env.example
+credentials.json
+*.jks
+*.keystore
+*.p8
+*.p12
+*.key
+*.pem
+*.mobileprovision
+
+# Backend build output
+backend/dist/
+
+# Expo / React Native
+.expo/
+dist/
+web-build/
+expo-env.d.ts
+.metro-health-check*
+*.orig.*
+.kotlin/
+app-example/
+
+# Generated native projects (recreated by `npx expo prebuild` / `npx expo run:android`)
+user/android/
+user/ios/
+ownerApp/android/
+ownerApp/ios/
+
+# Test coverage
+coverage/
+
+# TypeScript
+*.tsbuildinfo
+
+# Logs
+*.log
+npm-debug.*
+yarn-debug.*
+yarn-error.*
+
+# OS / editors
+.DS_Store
+Thumbs.db
+.idea/

@@ -1,0 +1,14 @@
+1<?xml version="1.0" encoding="utf-8"?>
+2<manifest xmlns:android="http://schemas.android.com/apk/res/android"
+3    package="expo.modules.espusbserial" >
+4
+5    <uses-sdk android:minSdkVersion="24" />
+6    <!-- Flashing boards over a USB cable. Optional, so the app still installs on phones without USB host support. -->
+7    <uses-feature
+7-->/home/ratul/Desktop/work/duonamic/ownerApp/modules/esp-usb-serial/android/src/main/AndroidManifest.xml:3:3-85
+8        android:name="android.hardware.usb.host"
+8-->/home/ratul/Desktop/work/duonamic/ownerApp/modules/esp-usb-serial/android/src/main/AndroidManifest.xml:3:17-57
+9        android:required="false" />
+9-->/home/ratul/Desktop/work/duonamic/ownerApp/modules/esp-usb-serial/android/src/main/AndroidManifest.xml:3:58-82
+10
+11</manifest>

@@ -1,0 +1,11 @@
+<?xml version="1.0" encoding="utf-8"?>
+<manifest xmlns:android="http://schemas.android.com/apk/res/android"
+    package="expo.modules.espusbserial" >
+
+    <uses-sdk android:minSdkVersion="24" />
+    <!-- Flashing boards over a USB cable. Optional, so the app still installs on phones without USB host support. -->
+    <uses-feature
+        android:name="android.hardware.usb.host"
+        android:required="false" />
+
+</manifest>

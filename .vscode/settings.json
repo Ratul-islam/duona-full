@@ -1,0 +1,16 @@
+{
+  // Keep VS Code from watching dependencies and build output: on Linux every watched folder uses one of a
+  // limited number of file watchers, and running out stops Metro (ENOSPC: file watchers reached).
+  "files.watcherExclude": {
+    "**/.git/objects/**": true,
+    "**/node_modules/**": true,
+    "**/android/build/**": true,
+    "**/android/app/build/**": true,
+    "**/android/.gradle/**": true,
+    "**/android/.cxx/**": true,
+    "**/ios/Pods/**": true,
+    "**/ios/build/**": true,
+    "**/.expo/**": true,
+    "**/dist/**": true
+  }
+}

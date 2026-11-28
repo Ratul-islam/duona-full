@@ -1,0 +1,4046 @@
+#include <esp_now.h>
+#include <WiFi.h>
+#include <esp_wifi.h>
+#include <esp_mac.h>
+#include <WiFiClient.h>
+#include <WiFiClientSecure.h>
+#include <HTTPClient.h>
+#include <Update.h>
+#include <esp_ota_ops.h>
+#include <mbedtls/sha256.h>
+#include <PubSubClient.h>
+#include <ArduinoJson.h>
+#include <Preferences.h>
+#include <NimBLEDevice.h>
+#include <Wire.h>
+#include <vector>
+#include <algorithm>
+#include <ESP32-HUB75-MatrixPanel-I2S-DMA.h>
+
+// Board firmware for Duonamic (the master). Contract: backend/docs/mqtt.md
+// Talks to its modules (slave.ino) over ESP-NOW. Update both together: the link check below
+// (PING from here, HB back) is what lets a module notice the master is gone and reconnect by itself.
+//
+// Setup over Bluetooth (owner app -> board, Nordic UART, lines ending in \n):
+//   AUTH:<setup password>
+//   SCAN                          (optional: lists the Wi-Fi networks the board sees, for the app to pick from)
+//   SSID:<ssid>,PASS:<password>,USER:<owner account id>
+// The board saves these, restarts, joins Wi-Fi and registers over MQTT with
+//   {"type":"device_reg","userId":<owner id>,"deviceSecret":...,"name":...,"fresh":true,"fw":"1.2.0"}  on devices/<id>/reg
+// The owner app waits for that registration before showing the board as added.
+
+// This firmware's version. Bump it for every release and publish the build on GitHub as `master-v<this>`:
+// the owner app offers an update when the published version is newer than this.
+#define FW_VERSION "1.2.0"
+
+// ================= CONFIG - REPLACE THESE WITH YOURS =================
+const char* MQTT_HOST      = "143.198.61.122";     // plain mqtt:// (no TLS); the backend's MQTT_URL broker (duonamicarena.com's server)
+// const char* MQTT_HOST   = "192.168.1.99";       // local development broker
+const uint16_t MQTT_PORT   = 1883;
+const char* MQTT_USER      = "ratul";
+const char* MQTT_PASSWORD  = "56645";
+const char* SETUP_PASSWORD = "12345";          // must match AUTH:<setup password> from the owner app
+const char* BOARD_NAME     = "Hole Board";
+const char* MODULE_TYPE    = "ir_hole_module";
+
+#define BUTTON_PIN 0                               // hold BOOT 5s = forget Wi-Fi/owner, back to BLE setup
+#define FACTORY_RESET_HOLD_MS 5000
+
+// --- Front panel: MCP23017 I/O expander on I2C (buttons + buzzer) ---
+// Board labels D0-D9 -> MCP23017 pins. Pin numbers: 0-7 = GPA0-GPA7, 8-15 = GPB0-GPB7.
+//   D0-D7 = GPB0-GPB7, D8 = GPA7, D9 = GPA6
+// Buttons pull the pin to GND when pressed (the chip's internal pull-ups are switched on).
+// The master is an ESP32-S3: its I2C bus is SDA 8 / SCL 9 (as in the old board firmware, display.ino).
+#if defined(CONFIG_IDF_TARGET_ESP32S3)
+#define PANEL_SDA 8
+#define PANEL_SCL 9
+#else
+#define PANEL_SDA 21                               // classic ESP32 (HUB75 defaults leave 21/22 free)
+#define PANEL_SCL 22
+#endif
+#define PANEL_STATUS_MS 10000                      // debug: a panel status line this often, so silence means something
+#define PANEL_I2C_ADDR 0x20                        // A0-A2 tied to GND; if nothing answers here, 0x20-0x27 are tried
+#define PANEL_I2C_HZ 100000                        // 100 kHz: safest over a cable to the panel
+#define PANEL_DEBUG true                           // print raw pin changes, presses, holds and retries on Serial
+// Which level a pressed button reads: 1 = LOW (switch to GND), 0 = HIGH (switch to 3.3 V),
+// -1 = learn it at start-up (every button is taken as NOT pressed when the chip is found).
+#define PANEL_ACTIVE_LOW -1
+#define MCP_D0 8
+#define MCP_D1 9
+#define MCP_D2 10
+#define MCP_D3 11
+#define MCP_D4 12
+#define MCP_D5 13
+#define MCP_D6 14
+#define MCP_D7 15
+#define MCP_D8 7
+#define MCP_D9 6
+#define PIN_SW1 MCP_D0                             // SW1-SW5: no job yet (presses are logged)
+#define PIN_SW2 MCP_D1
+#define PIN_SW3 MCP_D2
+#define PIN_SW4 MCP_D3
+#define PIN_SW5 MCP_D4
+#define PIN_SW6_START_STOP MCP_D5                  // press: start the loaded route / pause / resume
+#define PIN_SW7_POWER MCP_D6                       // hold 5 s: power saving on / off
+#define PIN_SW8_RESET MCP_D8                       // let go after 3 s: restart / hold 5 s: forget the owner and Wi-Fi
+#define PIN_BUZZER MCP_D7                          // output (active buzzer, on/off only)
+#define BUZZER_ACTIVE_HIGH true                    // false if the buzzer sounds when the pin is LOW
+#define BUZZER_GAME_SOUNDS true                    // beep on hits / game start / game end (false = buttons only)
+#define PANEL_POLL_MS 10
+#define PANEL_DEBOUNCE_MS 30
+#define PANEL_RETRY_MS 5000                        // expander missing or not answering: look for it again this often
+#define POWER_HOLD_MS 5000
+#define POWER_HINT_MS 1000                         // SW7 held this long: the display counts down
+#define RESTART_HOLD_MS 3000                       // SW8 held this long, then let go: restart
+#define OWNER_RESET_HOLD_MS 5000                   // SW8 held this long: forget the owner and Wi-Fi, and tell the backend
+#define RESTART_HINT_MS 1000                       // SW8 held this long: the display counts down
+#define POWER_SAVE_CPU_MHZ 80                      // lowest speed Wi-Fi (and so MQTT / ESP-NOW) still runs at
+#define NORMAL_CPU_MHZ 240
+#define DISPLAY_BRIGHTNESS 200
+
+#define MAX_SENSORS 12
+#define RESTORE_DELAY_MS 2000                      // slave blocks ~1.2s flashing green after a manual pairing
+#define PAIRING_WINDOW_MS (5UL * 60UL * 1000UL)
+// A module in pairing mode says so every second (PAIR_REQ); quiet for this long = it left pairing mode.
+#define PAIR_ACTIVE_MS 3500
+// Module firmware up to 1.2.0 sends PAIR_REQ straight after RECONNECT when looking for its remembered board,
+// even when it isn't in pairing mode. A PAIR_REQ this soon after a RECONNECT from a module this board doesn't
+// have is that, not pairing mode, and is ignored (see noteReconnect).
+#define RECONNECT_SHADOW_MS 1500
+#define PAIR_REPORT_MS 500                         // how often the list of modules in pairing mode is re-checked
+#define WIFI_TIMEOUT_MS 60000
+#define SETUP_RETRY_MS (5UL * 60UL * 1000UL)       // BLE fallback retries Wi-Fi after this (if creds exist)
+#define IDENTIFY_MS 3000
+#define IR_FORWARD_INTERVAL_MS 250
+
+// --- Links ---
+#define MQTT_BUFFER_BYTES 8192                     // Sync_layout carries every module's holes
+#define MQTT_RETRY_MIN_MS 2000                     // reconnect backoff: 2 s doubling up to 30 s
+#define MQTT_RETRY_MAX_MS 30000
+#define MQTT_SOCKET_TIMEOUT_S 3                    // a dead broker must not freeze the game loop for long
+#define OUTBOX_MAX 16                              // events kept while MQTT is down (sent on reconnect)
+#define PING_INTERVAL_MS 2000                      // master -> modules; they answer HB
+#define MODULE_LOST_MS 3000                        // no word from a module in a game for this long = gone
+#define MODULE_STATUS_LOST_MS 7000                 // no word for this long = offline in the owner app (module_status)
+#define MODULE_STATUS_CHECK_MS 1000
+#define TEST_IDLE_MS 90000                         // LED/sensor tests switch themselves off if left running
+#define SELF_TEST_MS 3000
+#define SELF_TEST_CHASE_MS 150
+
+// --- Game tuning ---
+#define IR_HIT_THRESHOLD 1000                      // ADC value that counts as a hit (raw "hits" only; not pegs, not the self-test)
+// Self-test: a sensor whose every reading is at the ends of the module's ADC range (ADS1015 at gain 1: 2047 =
+// 4.096 V, so 3.3 V is ~1650) is stuck: shorted, a broken wire, or something jammed against it. Readings in
+// between are a working sensor; whether a hole is empty is judged against its own empty value, not a fixed number.
+#define SENSOR_RAIL_LOW 8
+#define SENSOR_RAIL_HIGH 1640
+#define IR_HIT_WHEN_BELOW true                     // true: value < threshold = hit, false: value > threshold
+#define HIT_DEBOUNCE_MS 300
+#define POINTS_CORRECT 1
+#define POINTS_WRONG 1                             // taken off for a wrong hole, or the right hole with the wrong hand
+#define DEFAULT_PEG_THRESHOLD 50                   // before the hands are set: this far above empty = right hand, below = left
+#define MIN_PEG_THRESHOLD 10                       // the backend's limits for the thresholds the owner app sends
+#define MAX_PEG_THRESHOLD 2000
+// Left hand, set by the owner in the sensor test: a left stick held in a hole, "Set as left", and that hole's
+// reading becomes the left value. Left sticks read lower than right ones, so a peg is left when the reading is up
+// to PEG_RANGE_HALF above that value (or anywhere below it), and right when it's higher. Either way it must be at
+// least PEG_MIN_MOVE from the hole's empty value, which every hole still measures for itself.
+#define PEG_RANGE_HALF 100                         // the padding until the owner changes it (sensor test slider)
+#define PEG_PADDING_MIN 20
+#define PEG_PADDING_MAX 600
+#define PEG_MIN_MOVE 50                            // and it must be at least this far from the hole's empty value
+#define PEG_RANGE_BAND 16                          // readings this close together count as settled (with ranges)
+#define BASELINE_MAX_MS 3000                       // a sensor that never reads steady gets its average after this
+#define PEG_SETTLE_MAX_MS 800                      // a peg that never reads steady is judged after this
+#define PEG_COOLDOWN_MS 500                        // after a peg comes out, its hole ignores the swing for this long
+#define BASELINE_SAMPLES 5                       // steady readings averaged into a sensor's starting value
+#define LED_REFRESH_MS 1000                        // during a game, every module's ring is re-sent this often
+#define STEP_TIMEOUT_MS 60000                      // no hit at all for this long -> "timeout"
+#define RANDOM_ROUTE_STEPS 20                      // used if start_game arrives without a preset
+#define COUNTDOWN_STEP_MS 1000                     // start countdown: beep (3) ... beep (2) ... beep (1) ... BEEEP (GO)
+#define COUNTDOWN_STEPS 3                          // the first hole lights and the clock starts on the GO tone
+
+// --- Display (HUB75 LED matrix, ported as-is from the old board firmware) ---
+#define PANEL_RES_X 64
+#define PANEL_RES_Y 64
+#define PANEL_CHAIN 1
+#define DISPLAY_REFRESH_MS 100
+#define DISPLAY_REFRESH_GAME_MS 40                 // faster while a game runs: the timer shows milliseconds
+#define DISPLAY_GAMEEND_MS 5000
+#define DISPLAY_CONNECTED_MS 3000                  // "Connected" after the backend accepts the board
+#define DISPLAY_RESET_HINT_MS 1000                 // BOOT held this long: the display counts down to the reset
+#define REG_WAIT_MS 10000                          // no answer to device_reg in this long: carry on (older backend)
+#define REG_RETRY_MS 60000                         // turned away: ask again this often (the other owner may remove it)
+
+#define NUS_SERVICE_UUID "6e400001-b5a3-f393-e0a9-e50e24dcca9e"
+#define NUS_RX_UUID      "6e400002-b5a3-f393-e0a9-e50e24dcca9e"   // app -> board (write)
+#define NUS_TX_UUID      "6e400003-b5a3-f393-e0a9-e50e24dcca9e"   // board -> app (notify): AUTH:OK, AUTH:FAIL, SAVED, ERR:...
+
+// ================= DATA =================
+struct Slave {
+  uint8_t mac[6];
+  String id;                 // "AA:BB:CC:DD:EE:FF" = hardwareId
+  String fw;                 // firmware version the module reported ("" = not yet, or older firmware)
+  bool registered;           // registered by backend (registerModule / Sync_layout)
+  int index;                 // index from registerModule
+  bool active;
+  String layout;             // sensors its holes use, sorted, e.g. "0,1,2"
+  bool streaming;
+  bool irForward;            // troubleshooting: forward DATA as irSensorData
+  int lastVal[MAX_SENSORS];  // -1 = no reading yet
+  bool hitState[MAX_SENSORS];
+  // Peg detection (games and the sensor test), per sensor - see detectPeg.
+  int hist[MAX_SENSORS][3];    // last 3 readings, for a median that drops single spikes
+  uint8_t histN[MAX_SENSORS];
+  bool baseReady[MAX_SENSORS]; // the starting (empty) value is measured
+  int baseline[MAX_SENSORS];
+  int baseN[MAX_SENSORS];      // readings in the current measuring window
+  long baseSum[MAX_SENSORS];
+  int baseMin[MAX_SENSORS], baseMax[MAX_SENSORS];
+  bool moving[MAX_SENSORS];    // past the threshold, waiting for the reading to settle
+  int movePrev[MAX_SENSORS];
+  int8_t moveDir[MAX_SENSORS]; // the hand the settling reading means (+1 right, -1 left)
+  unsigned long moveSince[MAX_SENSORS];
+  unsigned long quietUntil[MAX_SENSORS]; // just taken out: the swing as a peg leaves isn't a new peg
+  int8_t pegDir[MAX_SENSORS];  // peg in this hole: +1 right hand, -1 left hand, 0 none
+  unsigned long measureFrom;   // when measuring the starting values began
+  unsigned long lastSeen;
+  int8_t reportedOnline;     // what the backend was last told (module_status): 1 online, 0 offline, -1 not yet
+  unsigned long pairReqAt;   // last PAIR_REQ while not yet added: it's in pairing mode (0 = never)
+  unsigned long restoreAt;   // 0 = nothing pending
+  unsigned long ledOffAt;    // 0 = nothing pending
+  unsigned long testUntil;   // 0 = no LED/sensor test running
+  unsigned long lastIrForward;
+  // self-test
+  bool stGot;                // sent any reading
+  uint16_t stSeen;           // bit per sensor: reported a value
+  uint16_t stClear;          // bit per sensor: read "not covered" at least once
+};
+
+std::vector<Slave> slaves;
+
+struct Packet {
+  uint8_t mac[6];
+  uint8_t data[250];
+  int len;
+};
+
+struct Step {
+  int hole;
+  String hand;               // "0" left, "1" right, "" unknown
+};
+
+struct HoleRef {
+  int slave;
+  int sensor;
+};
+
+struct Outgoing {
+  String topic;
+  String payload;
+  String type;
+};
+
+// Front-panel buttons (see FRONT PANEL). Defined up here, before any function: the Arduino IDE puts every
+// function's prototype above the first function, and panelPressed() takes a PanelButton.
+struct PanelButton {
+  uint8_t pin;
+  const char *name;
+  bool raw;                       // last reading
+  unsigned long rawSince;
+  bool down;                      // debounced
+  unsigned long downAt;
+  bool holdDone;                  // this press's hold action already ran (or the press doesn't count)
+};
+enum { BTN_SW1, BTN_SW2, BTN_SW3, BTN_SW4, BTN_SW5, BTN_START_STOP, BTN_POWER, BTN_RESET, BTN_COUNT };
+#define PANEL_BTN(pin, name) {pin, name, false, 0, false, 0, true}
+PanelButton panelBtns[BTN_COUNT] = {
+  PANEL_BTN(PIN_SW1, "SW1"), PANEL_BTN(PIN_SW2, "SW2"), PANEL_BTN(PIN_SW3, "SW3"), PANEL_BTN(PIN_SW4, "SW4"),
+  PANEL_BTN(PIN_SW5, "SW5"), PANEL_BTN(PIN_SW6_START_STOP, "SW6 start/stop"), PANEL_BTN(PIN_SW7_POWER, "SW7 power"),
+  PANEL_BTN(PIN_SW8_RESET, "SW8 reset"),
+};
+
+enum GameState { G_IDLE, G_SESSION, G_PRESET, G_RUNNING, G_PAUSED };
+
+QueueHandle_t rxQueue;
+QueueHandle_t bleLineQueue;
+Preferences prefs;
+WiFiClient net;
+PubSubClient mqtt(net);
+
+String boardId, deviceSecret, userId;
+String tReg, tStatus, tEvents, tSyncResult, tCmd, tCmdSync;
+
+bool quietData = false;
+bool pairingMode = false;
+unsigned long pairingUntil = 0;
+// The modules in pairing mode last reported to the backend ("-" = report again whatever it is).
+String reportedPairing = "-";
+unsigned long lastPairReport = 0;
+unsigned long lastMqttAttempt = 0;
+unsigned long mqttRetryMs = MQTT_RETRY_MIN_MS;
+bool firstConnectSinceBoot = true;
+unsigned long lastPing = 0;
+unsigned long lastModuleStatusCheck = 0;
+unsigned long lastLedRefresh = 0;
+// Before the hands are set (no ranges): how far a sensor must read above (right hand) / below (left hand) its
+// starting value. Fixed: both hands' sticks can move the reading the same way, which only ranges can tell apart.
+int pegRight = DEFAULT_PEG_THRESHOLD;
+int pegLeft = DEFAULT_PEG_THRESHOLD;
+bool rightUp = true;
+// The hands' range centres (raw readings), -1 = not set. Saved, so they survive a restart.
+int rangeLeft = -1;
+// How far above the left value still counts as left (the owner's padding, sensor test). Saved too.
+int rangeHalf = PEG_RANGE_HALF;
+String boardMode = "online";
+std::vector<Outgoing> outbox;
+
+GameState gameState = G_IDLE;
+String sessionId;
+String presetName;
+std::vector<Step> route;
+std::vector<HoleRef> holeMap;
+size_t stepIdx = 0;
+int correctHits = 0, wrongHits = 0;
+unsigned long gameStartMs = 0, pausedAccumMs = 0, pauseStartMs = 0, lastProgressMs = 0, lastHitMs = 0;
+// A started game first measures every sensor's starting value with all rings off; the first hole lights
+// (and the clock starts) only once that's done, so no peg can go in while the board thinks the holes are empty.
+bool gameReady = false;
+unsigned long readyBy = 0;
+unsigned long goAt = 0;        // sensors are ready and the countdown is running: play begins at this time (0 = not yet)
+int litSlave = -1;
+
+// --- Display state (mirrors the old firmware's globals) ---
+MatrixPanel_I2S_DMA *dma_display = nullptr;
+uint16_t myBLACK, myWHITE, myRED, myGREEN, myBLUE, myCYAN, myYELLOW, myTEAL, myMAGENTA, myPURPLE, myORANGE;
+
+String curCourse = "Select Preset";
+String lastCourse = "";       // tracks course-name redraws to avoid ghosting
+String lastDisplayMode = "";  // tracks which screen is up to avoid flicker
+bool isGameEnd = false;        // true right after a game finishes (drives the post-game screen)
+unsigned long gameEndTime = 0; // millis() snapshot of when the game ended
+unsigned long lastDisplayRefresh = 0;
+float Time = 0.00;
+unsigned long TimeMs = 0;      // the game time shown, in ms (Time is the same in seconds)
+int Score = 0;
+
+// Where the board is in starting up, for the display: the screens before the game loop runs.
+enum BootPhase { BP_BOOT, BP_SETUP, BP_WIFI, BP_RUNNING };
+BootPhase bootPhase = BP_BOOT;
+// Bluetooth setup, as the display shows it.
+enum SetupStage { SS_WAITING, SS_APP, SS_AUTH_FAIL, SS_AUTHED, SS_SCANNING, SS_SAVED };
+SetupStage setupStage = SS_WAITING;
+bool setupAfterWifiFail = false;   // in Bluetooth setup because the saved Wi-Fi didn't connect
+unsigned long setupEnteredAt = 0;
+String bleName = "";
+String wifiSsid = "";
+unsigned long wifiStartedAt = 0;
+// The backend's answer to device_reg, as the display shows it.
+enum RegState { REG_NONE, REG_PENDING, REG_OK, REG_REJECTED };
+RegState regState = REG_NONE;
+String regRejectReason = "";       // "owned_by_other" | "unknown_owner"
+unsigned long regSentAt = 0;
+unsigned long connectedUntil = 0;  // the "Connected" screen shows until then
+
+struct SelfTest {
+  bool running;
+  unsigned long startedAt;
+  int chaseStep;
+  unsigned long nextChaseAt;
+} selfTest = {false, 0, 0, 0};
+
+unsigned long buttonDownAt = 0;
+bool buttonDown = false;
+
+bool gameLive() { return gameState == G_RUNNING || gameState == G_PAUSED; }
+bool otaActive();     // a firmware update is running (see FIRMWARE UPDATES)
+void reportOtaOutcome();
+int otaPercent();
+bool otaUpdatingSelf();
+void publishModuleFw(int i);
+void publishModuleStatus();
+
+// ================= HELPERS =================
+String macToStr(const uint8_t *m) {
+  char buf[18];
+  snprintf(buf, sizeof(buf), "%02X:%02X:%02X:%02X:%02X:%02X", m[0], m[1], m[2], m[3], m[4], m[5]);
+  return String(buf);
+}
+
+bool strToMac(const String &s, uint8_t *mac) {
+  unsigned int b[6];
+  if (sscanf(s.c_str(), "%x:%x:%x:%x:%x:%x", &b[0], &b[1], &b[2], &b[3], &b[4], &b[5]) != 6) return false;
+  for (int i = 0; i < 6; i++) mac[i] = (uint8_t)b[i];
+  return true;
+}
+
+String jsonStr(JsonVariantConst v) {
+  if (v.isNull()) return "";
+  if (v.is<const char*>()) return String(v.as<const char*>());
+  String s;
+  serializeJson(v, s);
+  return s;
+}
+
+// Modules this board doesn't have that sent RECONNECT recently (see RECONNECT_SHADOW_MS).
+struct RecentReconnect { uint8_t mac[6]; unsigned long at; bool used; };
+RecentReconnect recentReconnects[8];
+int recentReconnectNext = 0;
+
+void noteReconnect(const uint8_t *mac) {
+  for (auto &r : recentReconnects) {
+    if (r.used && memcmp(r.mac, mac, 6) == 0) { r.at = millis(); return; }
+  }
+  RecentReconnect &r = recentReconnects[recentReconnectNext];
+  recentReconnectNext = (recentReconnectNext + 1) % 8;
+  memcpy(r.mac, mac, 6);
+  r.at = millis();
+  r.used = true;
+}
+
+bool justReconnected(const uint8_t *mac) {
+  for (auto &r : recentReconnects) {
+    if (r.used && memcmp(r.mac, mac, 6) == 0) return millis() - r.at < RECONNECT_SHADOW_MS;
+  }
+  return false;
+}
+
+int findSlave(const uint8_t *mac) {
+  for (size_t i = 0; i < slaves.size(); i++)
+    if (memcmp(slaves[i].mac, mac, 6) == 0) return i;
+  return -1;
+}
+
+int findById(String id) {
+  id.toUpperCase();
+  for (size_t i = 0; i < slaves.size(); i++)
+    if (slaves[i].id == id) return i;
+  return -1;
+}
+
+std::vector<int> registeredOrder() {
+  std::vector<int> order;
+  for (size_t i = 0; i < slaves.size(); i++)
+    if (slaves[i].registered) order.push_back(i);
+  std::sort(order.begin(), order.end(), [](int a, int b) { return slaves[a].index < slaves[b].index; });
+  return order;
+}
+
+// slaveIdx (0-based) = position among registered modules sorted by their index
+int slaveByIdx(int k) {
+  std::vector<int> o = registeredOrder();
+  return (k >= 0 && k < (int)o.size()) ? o[k] : -1;
+}
+
+int slaveIdxOf(int i) {
+  std::vector<int> o = registeredOrder();
+  for (size_t p = 0; p < o.size(); p++)
+    if (o[p] == i) return p;
+  return -1;
+}
+
+std::vector<int> parseLayout(const String &layout) {
+  std::vector<int> out;
+  int start = 0;
+  while (start < (int)layout.length()) {
+    int comma = layout.indexOf(',', start);
+    String v = (comma == -1) ? layout.substring(start) : layout.substring(start, comma);
+    v.trim();
+    if (v.length() > 0 && isDigit(v[0])) {
+      int n = v.toInt();
+      if (n >= 0 && n < MAX_SENSORS) out.push_back(n);
+    }
+    if (comma == -1) break;
+    start = comma + 1;
+  }
+  return out;
+}
+
+// Sensors sorted and without repeats: the order holes are numbered in, here and in the player app.
+String layoutFromList(std::vector<int> sensors) {
+  std::sort(sensors.begin(), sensors.end());
+  sensors.erase(std::unique(sensors.begin(), sensors.end()), sensors.end());
+  String s;
+  for (int n : sensors) {
+    if (n < 0 || n >= MAX_SENSORS) continue;
+    if (s.length()) s += ",";
+    s += String(n);
+  }
+  return s;
+}
+
+String layoutFromJson(JsonArrayConst arr) {
+  std::vector<int> sensors;
+  for (JsonVariantConst v : arr) {
+    if (v.is<int>()) sensors.push_back(v.as<int>());
+    else if (v.is<JsonObjectConst>() && v["index"].is<int>()) sensors.push_back(v["index"].as<int>());   // holePositions
+  }
+  return layoutFromList(sensors);
+}
+
+const String ALL_SENSORS = "0,1,2,3,4,5,6,7,8,9,10,11";
+
+void resetReadings(Slave &s);
+
+int addSlave(const uint8_t *mac) {
+  if (!esp_now_is_peer_exist(mac)) {
+    esp_now_peer_info_t peerInfo = {};
+    memcpy(peerInfo.peer_addr, mac, 6);
+    peerInfo.channel = 0;      // current Wi-Fi channel
+    peerInfo.encrypt = false;
+    if (esp_now_add_peer(&peerInfo) != ESP_OK) {
+      Serial.printf("[ERROR] Could not add peer %s\n", macToStr(mac).c_str());
+      return -1;
+    }
+  }
+  Slave s;
+  memcpy(s.mac, mac, 6);
+  s.id = macToStr(mac);
+  s.fw = "";
+  s.registered = false;
+  s.index = 0;
+  s.active = true;
+  s.layout = "";
+  s.streaming = false;
+  s.irForward = false;
+  resetReadings(s);
+  s.lastSeen = 0;
+  s.reportedOnline = -1;
+  s.pairReqAt = 0;
+  s.restoreAt = 0;
+  s.ledOffAt = 0;
+  s.testUntil = 0;
+  s.lastIrForward = 0;
+  s.stGot = false;
+  s.stSeen = 0;
+  s.stClear = 0;
+  slaves.push_back(s);
+  return slaves.size() - 1;
+}
+
+void sendRaw(const uint8_t *mac, const String &msg) {
+  if (msg.length() > 250) {
+    Serial.println("[ERROR] Message too long (max 250 bytes)");
+    return;
+  }
+  esp_err_t r = esp_now_send(mac, (const uint8_t *)msg.c_str(), msg.length());
+  if (r != ESP_OK) Serial.printf("[ERROR] esp_now_send to %s failed (%d)\n", macToStr(mac).c_str(), r);
+}
+
+// target: -1 = all, otherwise slave index
+void sendTo(int target, const String &msg) {
+  if (target == -1) {
+    for (auto &s : slaves) sendRaw(s.mac, msg);
+  } else {
+    if (target < 0 || target >= (int)slaves.size()) return;
+    sendRaw(slaves[target].mac, msg);
+  }
+  Serial.printf("-> %s : %s\n", target == -1 ? "ALL" : ("S" + String(target + 1)).c_str(), msg.c_str());
+}
+
+// Readings start over, starting values included: they're measured again from the next readings.
+void resetReadings(Slave &s) {
+  for (int k = 0; k < MAX_SENSORS; k++) {
+    s.lastVal[k] = -1; s.hitState[k] = false;
+    s.histN[k] = 0;
+    s.baseReady[k] = false; s.baseline[k] = 0; s.baseN[k] = 0; s.baseSum[k] = 0; s.baseMin[k] = 0; s.baseMax[k] = 0;
+    s.moving[k] = false; s.movePrev[k] = 0; s.moveDir[k] = 0; s.moveSince[k] = 0; s.quietUntil[k] = 0;
+    s.pegDir[k] = 0;
+  }
+  s.measureFrom = millis();
+}
+
+// ================= PERSISTENCE =================
+void saveModules() {
+  JsonDocument doc;
+  JsonArray arr = doc.to<JsonArray>();
+  for (auto &s : slaves) {
+    if (!s.registered) continue;
+    JsonObject o = arr.add<JsonObject>();
+    o["id"] = s.id;
+    o["i"] = s.index;
+    o["a"] = s.active;
+    o["l"] = s.layout;
+  }
+  String out;
+  serializeJson(doc, out);
+  prefs.putString("modules", out);
+}
+
+void loadModules() {
+  JsonDocument doc;
+  if (deserializeJson(doc, prefs.getString("modules", "[]"))) return;
+  for (JsonObject o : doc.as<JsonArray>()) {
+    uint8_t mac[6];
+    if (!strToMac(o["id"] | "", mac)) continue;
+    int i = addSlave(mac);
+    if (i < 0) continue;
+    slaves[i].registered = true;
+    slaves[i].index = o["i"] | 0;
+    slaves[i].active = o["a"] | true;
+    slaves[i].layout = layoutFromList(parseLayout(o["l"] | ""));
+    Serial.printf("[NVS] Loaded module %s index=%d active=%d layout=[%s]\n", slaves[i].id.c_str(),
+                  slaves[i].index, slaves[i].active, slaves[i].layout.c_str());
+  }
+}
+
+// After a restart the modules may still be streaming or lit from before: put them in a known state.
+void resetModulesAfterBoot() {
+  for (int i : registeredOrder()) {
+    sendTo(i, "SENSOR:OFF");
+    sendTo(i, "LED:-1");
+    if (slaves[i].layout.length()) sendTo(i, "SYNC:" + slaves[i].layout);
+    sendTo(i, "VER?");   // modules still paired from before this restart don't re-pair, so ask
+  }
+}
+
+void ensureSecret() {
+  deviceSecret = prefs.getString("secret", "");
+  if (deviceSecret.length() >= 16) return;
+  deviceSecret = "";
+  for (int i = 0; i < 8; i++) {          // call with radio on so esp_random() is hardware random
+    char buf[5];
+    snprintf(buf, sizeof(buf), "%04X", (unsigned)(esp_random() & 0xFFFF));
+    deviceSecret += buf;
+  }
+  prefs.putString("secret", deviceSecret);
+}
+
+void printQr() {
+  Serial.printf("[QR] {\"type\":\"device\",\"v\":1,\"deviceId\":\"%s\",\"deviceSecret\":\"%s\"}\n",
+                boardId.c_str(), deviceSecret.c_str());
+}
+
+// Back to Bluetooth setup. `everything`: the owner removed the board in the app, so it keeps nothing of theirs
+// (Wi-Fi, owner, modules, sensitivity, and the secret in its player QR code, so their printed codes stop working);
+// otherwise (BOOT held 5 s) only the Wi-Fi and owner are forgotten.
+void showResetScreen(bool everything);
+
+// Set by ownerReset(): the reset is noted in flash, so the next device_reg says so (`reset: true`) in case the
+// backend didn't hear `factory_reset` (the board was offline).
+bool noteOwnerReset = false;
+
+void factoryReset(bool everything) {
+  Serial.println(everything ? "[RESET] Removed by its owner: erasing all settings, restarting into BLE setup..."
+                            : "[RESET] Forgetting Wi-Fi and owner, restarting into BLE setup...");
+  showResetScreen(everything);
+  if (mqtt.connected()) {
+    mqtt.publish(tStatus.c_str(), "{\"type\":\"presence\",\"online\":false}", true);
+    mqtt.disconnect();
+  }
+  if (everything) {
+    prefs.clear();
+  } else {
+    prefs.remove("ssid");
+    prefs.remove("pass");
+    prefs.remove("userId");
+    prefs.remove("fresh");
+  }
+  if (noteOwnerReset) prefs.putBool("wasReset", true);
+  delay(200);
+  ESP.restart();
+}
+
+void factoryResetBeep();   // FRONT PANEL: the buzzer is on the MCP23017
+
+void checkFactoryButton() {
+  if (digitalRead(BUTTON_PIN) == LOW) {
+    if (!buttonDown) { buttonDown = true; buttonDownAt = millis(); }
+    else if (millis() - buttonDownAt >= FACTORY_RESET_HOLD_MS) { factoryResetBeep(); factoryReset(false); }
+  } else {
+    buttonDown = false;
+  }
+}
+
+// ================= FRONT PANEL (MCP23017: buttons + buzzer) =================
+// Talks to the expander's registers directly over Wire (no extra library), so a missing or failing chip is
+// noticed: the board then runs on without its panel and looks for the chip again every PANEL_RETRY_MS.
+//   SW6 (start/stop)  press      : start the loaded route / pause the running game / resume the paused one
+//   SW7 (pow_manual)  hold 5 s   : power saving on: the game (if any) ends, the modules go to sleep (rings and
+//                                  sensors off), the display goes dark / hold 5 s again: everything back on
+//   SW8 (reset)       hold 3 s, let go : end the game (if any) and restart the board. The owner, Wi-Fi and
+//                                        modules are kept.
+//                     hold 5 s   : reset: the game ends, the backend is told (the arena leaves its owner's account
+//                                  and the player is disconnected), then the owner and Wi-Fi are forgotten and the
+//                                  board restarts into Bluetooth setup. Offline, the backend is told at the next setup.
+//   SW1-SW5                      : no job yet; presses are only logged
+void pauseGame();
+void resumeGame();
+void startGame();
+void finishSelfTest();
+void stopTroubleshoot(int i);
+void stopGameHardware();
+void showUpdate();
+void showRestartScreen();
+const char *stateName();
+void endSession();
+void publishJson(const String &topic, JsonDocument &doc, bool retained);
+
+#define MCP_IODIRA 0x00
+#define MCP_IODIRB 0x01
+#define MCP_IPOLA  0x02
+#define MCP_IPOLB  0x03
+#define MCP_IOCON  0x0A
+#define MCP_GPPUA  0x0C
+#define MCP_GPPUB  0x0D
+#define MCP_GPIOA  0x12
+#define MCP_OLATA  0x14
+#define MCP_OLATB  0x15
+#define PANEL_CHECK_MS 1000                        // how often the chip's settings are checked (a brown-out resets them)
+
+const uint16_t PANEL_DIR = 0xFFFF & ~(1u << PIN_BUZZER);   // 1 = input: everything but the buzzer
+
+// GPA7 and GPB7 are output-only on current MCP23017 silicon: their settings may not read back, so checks skip them.
+#define MCP_CHECK_MASK 0x7F7F
+
+bool panelOk = false;
+uint8_t panelAddr = PANEL_I2C_ADDR;
+unsigned long panelRetryAt = 0, lastPanelPoll = 0, lastPanelCheck = 0, lastPanelStatus = 0;
+bool panelWireOk = false;
+uint16_t panelOlat = 0;           // what the output latch holds (only the buzzer bit matters)
+uint16_t panelIdle = 0xFFFF;      // pin levels with no button pressed (bit set = HIGH)
+uint16_t panelLastRaw = 0;        // last GPIO reading printed (debug)
+int panelTries = 0;
+
+
+bool powerSave = false;
+int displayBrightness = -1;       // what the panel is set to (-1 = not set yet)
+
+// ---- buzzer: patterns in ms, sound / gap / sound / gap / ... (an active buzzer: rhythm only, one pitch) ----
+// Every action has its own rhythm, so it can be told by ear. Try them all with the serial command `beep all`.
+// Game
+// The universal start tone: beep (3) ... beep (2) ... beep (1) ... BEEEEP (go). Paced by COUNTDOWN_STEP_MS.
+const uint16_t BEEP_GAME_START[] = {200, COUNTDOWN_STEP_MS - 200, 200, COUNTDOWN_STEP_MS - 200,
+                                    200, COUNTDOWN_STEP_MS - 200, 1000};
+const uint16_t BEEP_HIT_OK[]     = {60};                                      // tip - right hole, right hand
+const uint16_t BEEP_HIT_WRONG[]  = {350};                                     // buuu - wrong hole or hand
+const uint16_t BEEP_GAME_END[]   = {200, 100, 200, 100, 200, 100, 700};       // ta ta ta TAAAA - finished
+const uint16_t BEEP_TIMEOUT[]    = {700, 150, 700};                           // BUUU BUUU - abandoned, no hit for 60 s
+// SW6 start/stop
+const uint16_t BEEP_SW_START[]   = {40, 60, 40};                              // ti-ti - starting (fanfare follows once sensors are ready)
+const uint16_t BEEP_SW_PAUSE[]   = {350, 120, 80};                            // tooo-ti - paused
+const uint16_t BEEP_SW_RESUME[]  = {80, 120, 350};                            // ti-tooo - resumed
+// SW7 power
+const uint16_t BEEP_POWER_TICK[] = {30};                                      // each second of the hold
+const uint16_t BEEP_SLEEP[]      = {80, 100, 160, 140, 320, 200, 600};        // slowing down - power saving on
+const uint16_t BEEP_WAKE[]       = {600, 200, 320, 140, 160, 100, 80};        // speeding up - awake again
+// SW8 reset
+const uint16_t BEEP_RESET_TICK[] = {15, 50, 15};                              // each second of the hold (double tick)
+const uint16_t BEEP_RESTART[]    = {60, 60, 60, 60, 60, 60, 1000};            // trrr-TOOOOT - restarting
+// BOOT (forget Wi-Fi and owner)
+const uint16_t BEEP_FACTORY[]    = {1500};                                    // one very long tone
+// Other buttons
+const uint16_t BEEP_CLICK[]      = {25};                                      // SW1-SW5 (no job yet), `panel` command
+const uint16_t BEEP_CANCEL[]     = {150, 100, 150};                           // let go before a hold finished
+const uint16_t BEEP_ERROR[]      = {60, 40, 60, 40, 60, 40, 60};              // brrrr - can't do that now
+
+struct BeepSound { const char *name; const uint16_t *pattern; uint8_t len; };
+#define BEEP_ENTRY(n, p) {n, p, sizeof(p) / sizeof(p[0])}
+const BeepSound BEEP_SOUNDS[] = {
+  BEEP_ENTRY("game_start", BEEP_GAME_START), BEEP_ENTRY("hit_ok", BEEP_HIT_OK), BEEP_ENTRY("hit_wrong", BEEP_HIT_WRONG),
+  BEEP_ENTRY("game_end", BEEP_GAME_END), BEEP_ENTRY("timeout", BEEP_TIMEOUT), BEEP_ENTRY("sw6_start", BEEP_SW_START),
+  BEEP_ENTRY("sw6_pause", BEEP_SW_PAUSE), BEEP_ENTRY("sw6_resume", BEEP_SW_RESUME), BEEP_ENTRY("sw7_tick", BEEP_POWER_TICK),
+  BEEP_ENTRY("sw7_sleep", BEEP_SLEEP), BEEP_ENTRY("sw7_wake", BEEP_WAKE), BEEP_ENTRY("sw8_tick", BEEP_RESET_TICK),
+  BEEP_ENTRY("sw8_restart", BEEP_RESTART), BEEP_ENTRY("boot_factory", BEEP_FACTORY), BEEP_ENTRY("click", BEEP_CLICK),
+  BEEP_ENTRY("cancel", BEEP_CANCEL), BEEP_ENTRY("error", BEEP_ERROR),
+};
+#define BEEP(p) beep(p, sizeof(p) / sizeof(p[0]))
+#define BEEP_NOW(p) beepBlocking(p, sizeof(p) / sizeof(p[0]))   // plays it all before returning (just before a restart)
+#define GAME_BEEP(p) do { if (BUZZER_GAME_SOUNDS && !powerSave) BEEP(p); } while (0)
+
+const uint16_t *buzzPattern = nullptr;
+uint8_t buzzLen = 0, buzzIdx = 0;
+unsigned long buzzStepAt = 0;
+
+bool mcpWrite(uint8_t reg, uint8_t val) {
+  Wire.beginTransmission(panelAddr);
+  Wire.write(reg);
+  Wire.write(val);
+  return Wire.endTransmission() == 0;
+}
+
+// Two registers in a row (A then B), as one 16-bit value: bit n = pin n (0-7 port A, 8-15 port B).
+// A full STOP between setting the register and reading it (the MCP23017 keeps the register pointer): some
+// ESP32 cores report repeated-start (endTransmission(false)) as an error even when it worked.
+bool mcpRead16(uint8_t reg, uint16_t &out) {
+  Wire.beginTransmission(panelAddr);
+  Wire.write(reg);
+  uint8_t err = Wire.endTransmission();
+  if (err != 0) { if (PANEL_DEBUG) Serial.printf("[PANEL] I2C write of reg 0x%02X failed (err %u)\n", reg, err); return false; }
+  int got = Wire.requestFrom((int)panelAddr, 2);
+  if (got != 2) { if (PANEL_DEBUG) Serial.printf("[PANEL] I2C read of reg 0x%02X got %d of 2 bytes\n", reg, got); while (Wire.available()) Wire.read(); return false; }
+  uint8_t a = Wire.read();
+  uint8_t b = Wire.read();
+  out = a | ((uint16_t)b << 8);
+  return true;
+}
+
+bool i2cPing(uint8_t addr) {
+  Wire.beginTransmission(addr);
+  return Wire.endTransmission() == 0;
+}
+
+// Every device on the bus, printed; returns an MCP23017-range address (0x20-0x27) that answered, configured one first.
+int panelScan(bool print) {
+  int found = -1, count = 0;
+  if (print) Serial.printf("[PANEL] Scanning I2C (SDA %d, SCL %d):", PANEL_SDA, PANEL_SCL);
+  for (uint8_t a = 0x08; a < 0x78; a++) {
+    if (!i2cPing(a)) continue;
+    count++;
+    if (print) Serial.printf(" 0x%02X", a);
+    if (a >= 0x20 && a <= 0x27 && (found < 0 || a == PANEL_I2C_ADDR)) found = a;
+  }
+  if (print) {
+    if (!count) Serial.print(" nothing answered - check SDA/SCL pins, 3.3 V / GND to the MCP23017, its RESET pin (must be HIGH) and pull-ups");
+    Serial.println();
+  }
+  return found;
+}
+
+String bits8(uint8_t v) {
+  String out;
+  for (int i = 7; i >= 0; i--) out += (v >> i) & 1 ? '1' : '0';
+  return out;
+}
+
+void printPanelRaw(const char *why, uint16_t gpio) {
+  Serial.printf("[PANEL] %s GPIOA=%s GPIOB=%s (bit 7..0) |", why, bits8(gpio & 0xFF).c_str(), bits8(gpio >> 8).c_str());
+  for (auto &b : panelBtns) Serial.printf(" %s:%s", b.name, (gpio >> b.pin) & 1 ? "H" : "L");
+  Serial.println();
+}
+
+uint16_t buzzerOffLatch() { return BUZZER_ACTIVE_HIGH ? 0 : (1u << PIN_BUZZER); }
+
+bool panelInit() {
+  panelOlat = buzzerOffLatch();
+  // The latch is set before the pin becomes an output, so the buzzer doesn't chirp.
+  bool ok = mcpWrite(MCP_IOCON, 0x00) &&
+            mcpWrite(MCP_OLATA, panelOlat & 0xFF) && mcpWrite(MCP_OLATB, panelOlat >> 8) &&
+            mcpWrite(MCP_IPOLA, 0x00) && mcpWrite(MCP_IPOLB, 0x00) &&
+            mcpWrite(MCP_GPPUA, PANEL_DIR & 0xFF) && mcpWrite(MCP_GPPUB, PANEL_DIR >> 8) &&
+            mcpWrite(MCP_IODIRA, PANEL_DIR & 0xFF) && mcpWrite(MCP_IODIRB, PANEL_DIR >> 8);
+  if (!ok) { Serial.printf("[PANEL] Setting up the MCP23017 at 0x%02X failed (I2C write error).\n", panelAddr); return false; }
+  uint16_t dir = 0, pu = 0;
+  if (!mcpRead16(MCP_IODIRA, dir) || !mcpRead16(MCP_GPPUA, pu)) return false;
+  Serial.printf("[PANEL] Read back: IODIR=0x%04X (want 0x%04X) GPPU=0x%04X (want 0x%04X)\n", dir, PANEL_DIR, pu, PANEL_DIR);
+  // Something else at this address won't read back what was written. GPA7/GPB7 are skipped (output-only silicon).
+  if ((dir & MCP_CHECK_MASK) != (PANEL_DIR & MCP_CHECK_MASK) || (pu & MCP_CHECK_MASK) != (PANEL_DIR & MCP_CHECK_MASK)) {
+    Serial.println("[PANEL] Read-back doesn't match - not an MCP23017, or it isn't taking writes.");
+    return false;
+  }
+  return true;
+}
+
+// Is button `b` pressed in this reading?
+bool panelPressed(const PanelButton &b, uint16_t gpio) {
+  uint16_t bit = 1u << b.pin;
+#if PANEL_ACTIVE_LOW == 1
+  return !(gpio & bit);
+#elif PANEL_ACTIVE_LOW == 0
+  return gpio & bit;
+#else
+  return (gpio ^ panelIdle) & bit;
+#endif
+}
+
+// The chip stopped answering (unplugged, bus fault) or lost its settings: no button counts until it's back.
+void panelLost(const char *why) {
+  if (panelOk) Serial.printf("[PANEL] Front panel lost (%s) - buttons and buzzer off until it's back.\n", why);
+  panelOk = false;
+  panelRetryAt = millis() + PANEL_RETRY_MS;
+  buzzPattern = nullptr;
+  for (auto &b : panelBtns) { b.down = false; b.raw = false; b.holdDone = true; }
+  panelTries = 0;
+}
+
+void buzzerSet(bool on) {
+  if (!panelOk) return;
+  uint16_t bit = 1u << PIN_BUZZER;
+  uint16_t o = (on == BUZZER_ACTIVE_HIGH) ? (panelOlat | bit) : (panelOlat & ~bit);
+  if (o == panelOlat) return;
+  bool portB = PIN_BUZZER >= 8;
+  if (mcpWrite(portB ? MCP_OLATB : MCP_OLATA, portB ? (o >> 8) : (o & 0xFF))) panelOlat = o;
+  else panelLost("write failed");
+}
+
+void beep(const uint16_t *pattern, uint8_t len) {
+  if (!panelOk || len == 0) return;
+  buzzPattern = pattern;
+  buzzLen = len;
+  buzzIdx = 0;
+  buzzStepAt = millis();
+  buzzerSet(true);
+}
+
+void processBuzzer() {
+  if (!buzzPattern) return;
+  if (millis() - buzzStepAt < buzzPattern[buzzIdx]) return;
+  buzzIdx++;
+  buzzStepAt = millis();
+  if (buzzIdx >= buzzLen) { buzzPattern = nullptr; buzzerSet(false); return; }
+  buzzerSet(buzzIdx % 2 == 0);   // even steps sound, odd steps are gaps
+}
+
+// Whole pattern now, waiting it out: for the moment just before a restart, when loop() won't run again.
+void beepBlocking(const uint16_t *pattern, uint8_t len) {
+  if (!panelOk) return;
+  buzzPattern = nullptr;
+  for (uint8_t i = 0; i < len; i++) {
+    buzzerSet(i % 2 == 0);
+    delay(pattern[i]);
+  }
+  buzzerSet(false);
+}
+
+void factoryResetBeep() { BEEP_NOW(BEEP_FACTORY); }
+
+void stopBeep() {
+  buzzPattern = nullptr;
+  buzzerSet(false);
+}
+
+// How long a button has been held in the current press (0 = not held, or its hold action already ran).
+unsigned long panelHeldFor(int b) {
+  const PanelButton &p = panelBtns[b];
+  return (panelOk && p.down && !p.holdDone) ? millis() - p.downAt : 0;
+}
+
+// When the BOOT countdown (forget Wi-Fi and owner) started; 0 = BOOT isn't held.
+unsigned long resetHoldSince() {
+  return buttonDown ? buttonDownAt : 0;
+}
+
+// The board ends the game it holds (running, paused, or a player connected but not started) and tells the
+// backend why, so the player sees it instead of a game that hangs. reason: "power_save" | "board_reset".
+void cancelSession(const char *reason) {
+  if (sessionId.length() == 0) {
+    Serial.printf("[GAME] No game to clear (%s).\n", reason);
+    return;
+  }
+  Serial.printf("[GAME] Clearing session %s (state '%s'): %s\n", sessionId.c_str(), stateName(), reason);
+  JsonDocument doc;
+  doc["type"] = "session_cancelled";
+  doc["reason"] = reason;
+  doc["session_id"] = sessionId;
+  publishJson(tEvents, doc, false);
+  if (gameLive()) stopGameHardware();
+  isGameEnd = false;
+  endSession();
+}
+
+// Every module: rings and sensors off, then SLEEP (module firmware 1.2.0+ also slows down). LED:-1 / SENSOR:OFF
+// go first, so a module on older firmware still goes dark. While asleep, SLEEP is repeated with every PING, so
+// a module that missed it, restarted, or reconnected goes back to sleep within PING_INTERVAL_MS.
+void sleepModules() {
+  for (size_t i = 0; i < slaves.size(); i++) {
+    slaves[i].streaming = false;
+    slaves[i].ledOffAt = 0;
+    sendRaw(slaves[i].mac, "LED:-1");
+    sendRaw(slaves[i].mac, "SENSOR:OFF");
+    sendRaw(slaves[i].mac, "SLEEP");
+    Serial.printf("[POWER] Module %s -> SLEEP\n", slaves[i].id.c_str());
+  }
+}
+
+void wakeModules() {
+  for (size_t i = 0; i < slaves.size(); i++) {
+    sendRaw(slaves[i].mac, "WAKE");
+    Serial.printf("[POWER] Module %s -> WAKE\n", slaves[i].id.c_str());
+  }
+}
+
+void setDisplayBrightness(int level) {
+  if (!dma_display || level == displayBrightness) return;
+  dma_display->setBrightness8(level);
+  displayBrightness = level;
+}
+
+// Power saving: the game (if any) is cleared, every module goes to sleep (rings and sensors off), the display goes
+// dark and the CPU slows down. Wi-Fi, MQTT and the module link stay up, so the board still shows online and
+// can be woken. Nothing that starts a game or lights a ring is accepted until it wakes.
+void enterPowerSave() {
+  if (powerSave) return;
+  Serial.println("[POWER] ===== Power saving ON =====");
+  cancelSession("power_save");
+  if (selfTest.running) finishSelfTest();
+  for (size_t i = 0; i < slaves.size(); i++)
+    if (slaves[i].irForward || slaves[i].testUntil) stopTroubleshoot(i);
+  pairingMode = false;
+  isGameEnd = false;
+  connectedUntil = 0;
+  sleepModules();
+  litSlave = -1;
+  BEEP(BEEP_SLEEP);
+  powerSave = true;
+  if (dma_display) dma_display->clearScreen();
+  setDisplayBrightness(0);
+  lastDisplayMode = "";
+  setCpuFrequencyMhz(POWER_SAVE_CPU_MHZ);
+  Serial.printf("[POWER] Display off, CPU %d MHz, %d module(s) asleep. Hold the power button 5 s to wake.\n",
+                getCpuFrequencyMhz(), (int)slaves.size());
+}
+
+void exitPowerSave() {
+  if (!powerSave) return;
+  setCpuFrequencyMhz(NORMAL_CPU_MHZ);
+  powerSave = false;
+  setDisplayBrightness(DISPLAY_BRIGHTNESS);
+  lastDisplayMode = "";
+  wakeModules();
+  BEEP(BEEP_WAKE);
+  Serial.printf("[POWER] ===== Power saving OFF ===== (CPU %d MHz, display on, modules woken)\n", getCpuFrequencyMhz());
+}
+
+// SW8 held 5 s: the game ends, the backend is told (`factory_reset`: the arena leaves its owner's account and its
+// player is disconnected), then the owner and Wi-Fi are forgotten and the board restarts into Bluetooth setup.
+// The modules stay paired; the backend sends the new owner's layout after the next setup. Offline, the reset is
+// noted and the next device_reg says `reset: true`, so the backend releases it from the old owner then.
+void ownerReset() {
+  Serial.println("[RESET] ===== SW8 held 5 s: forgetting the owner and Wi-Fi =====");
+  BEEP_NOW(BEEP_FACTORY);
+  cancelSession("board_reset");
+  stopGameHardware();
+  if (powerSave) wakeModules();
+  if (mqtt.connected()) {
+    JsonDocument doc;
+    doc["type"] = "factory_reset";
+    doc["deviceSecret"] = deviceSecret;   // proves it's this board (the backend checks it against its QR secret)
+    doc["fw"] = FW_VERSION;
+    publishJson(tEvents, doc, false);
+    for (int k = 0; k < 10; k++) { mqtt.loop(); delay(20); }   // let it (and the cancelled game) go out
+    Serial.println("[RESET] Backend told: the arena leaves its owner's account.");
+  } else {
+    Serial.println("[RESET] MQTT is down: the backend is told at the next setup (device_reg reset: true).");
+  }
+  noteOwnerReset = true;
+  factoryReset(false);
+}
+
+// SW8 held 3 s, or a module's button held 7 s (RESTART_REQ): the game is cleared and the board restarts. Only RAM state goes (game, tests, pairing mode, power
+// saving); the owner, Wi-Fi, modules and sensitivity are in flash and are kept.
+void restartBoard() {
+  Serial.println("[RESET] ===== Reset button: clearing the game and restarting =====");
+  showRestartScreen();
+  cancelSession("board_reset");
+  stopGameHardware();   // no ring stays lit on the modules while this board is gone
+  if (powerSave) wakeModules();
+  if (mqtt.connected()) {
+    mqtt.loop();
+    mqtt.publish(tStatus.c_str(), "{\"type\":\"presence\",\"online\":false}", true);
+    mqtt.disconnect();
+    Serial.println("[RESET] Backend told; MQTT closed.");
+  } else {
+    Serial.println("[RESET] MQTT is down: the backend will end the game when the board reports in after the restart.");
+  }
+  Serial.println("[RESET] Owner, Wi-Fi and modules are kept. Restarting now.");
+  Serial.flush();
+  BEEP_NOW(BEEP_RESTART);   // ~1.4 s, which also lets the last messages (ESP-NOW and TCP) go out
+  ESP.restart();
+}
+
+// SW6: start the loaded route / pause / resume. Also the serial command `pause`, so the game side can be tested
+// without the panel.
+void startStopPressed() {
+  Serial.printf("[PANEL] Start/stop: game state '%s', power saving %s\n", stateName(), powerSave ? "ON" : "off");
+  if (powerSave) { BEEP(BEEP_ERROR); Serial.println("[PANEL] Power saving is on - hold power 5 s to wake first."); }
+  else if (gameState == G_PRESET) {
+    // A route is loaded and waiting: start it, same as Start in the app (the board sends session_started).
+    Serial.printf("[GAME] Starting '%s' (%d steps) from the board, session %s\n", presetName.c_str(), (int)route.size(),
+                  sessionId.c_str());
+    BEEP(BEEP_SW_START);
+    startGame();
+    if (gameLive()) Serial.printf("[GAME] Started from the board -> state '%s'\n", stateName());
+    else { BEEP(BEEP_ERROR); Serial.println("[GAME] Could not start (see the reason above)."); }
+  }
+  else if (gameState == G_RUNNING) {
+    pauseGame();
+    BEEP(BEEP_SW_PAUSE);
+    Serial.printf("[GAME] Paused from the board -> state '%s' (pause_game sent for session %s)\n", stateName(), sessionId.c_str());
+  } else if (gameState == G_PAUSED) {
+    resumeGame();
+    BEEP(BEEP_SW_RESUME);
+    Serial.printf("[GAME] Resumed from the board -> state '%s' (resume_game sent)\n", stateName());
+  } else {
+    BEEP(BEEP_ERROR);
+    Serial.printf("[PANEL] Nothing to start, pause or resume (state '%s'): pick a route in the app first.\n", stateName());
+  }
+}
+
+// SW8 has been held past RESTART_HOLD_MS: letting go now restarts; holding on to OWNER_RESET_HOLD_MS resets.
+bool restartArmed = false;
+
+void onPanelPress(int b) {
+  Serial.printf("[PANEL] %s pressed\n", panelBtns[b].name);
+  if (b == BTN_RESET) restartArmed = false;
+  if (bootPhase != BP_RUNNING) {   // starting up / Bluetooth setup: only reset does anything
+    if (b == BTN_RESET) Serial.printf("[RESET] Hold %d s and let go to restart, or %d s to forget the owner and Wi-Fi\n", RESTART_HOLD_MS / 1000, OWNER_RESET_HOLD_MS / 1000);
+    else Serial.println("[PANEL] (ignored: board still starting up / in Bluetooth setup)");
+    return;
+  }
+  if (b == BTN_START_STOP) startStopPressed();
+  else if (b == BTN_POWER) Serial.printf("[POWER] Keep holding %d s to turn power saving %s\n", POWER_HOLD_MS / 1000, powerSave ? "OFF" : "ON");
+  else if (b == BTN_RESET) Serial.printf("[RESET] Hold %d s and let go to restart, or %d s to forget the owner and Wi-Fi\n", RESTART_HOLD_MS / 1000, OWNER_RESET_HOLD_MS / 1000);
+  else { BEEP(BEEP_CLICK); Serial.printf("[PANEL] %s has no job yet.\n", panelBtns[b].name); }
+}
+
+void onPanelHeld(int b, unsigned long held) {
+  PanelButton &p = panelBtns[b];
+  // Progress, once a second.
+  static unsigned long lastTick[BTN_COUNT];
+  if ((b == BTN_POWER || b == BTN_RESET) && held >= 1000 && held / 1000 != lastTick[b]) {
+    lastTick[b] = held / 1000;
+    unsigned long need = b == BTN_POWER ? POWER_HOLD_MS : OWNER_RESET_HOLD_MS;
+    Serial.printf("[PANEL] %s held %lus / %lus\n", p.name, held / 1000, need / 1000);
+    if (held < need) { if (b == BTN_POWER) BEEP(BEEP_POWER_TICK); else BEEP(BEEP_RESET_TICK); }
+  }
+  if (held < 1000) lastTick[b] = 0;
+  if (b == BTN_POWER && held >= POWER_HOLD_MS) {
+    p.holdDone = true;
+    if (bootPhase != BP_RUNNING) { Serial.println("[POWER] Ignored: board still starting up / in Bluetooth setup."); return; }
+    if (otaActive()) { BEEP(BEEP_ERROR); Serial.println("[POWER] Not during a firmware update."); return; }
+    if (powerSave) exitPowerSave(); else enterPowerSave();
+  } else if (b == BTN_RESET && held >= OWNER_RESET_HOLD_MS) {
+    p.holdDone = true;
+    ownerReset();
+  } else if (b == BTN_RESET && held >= RESTART_HOLD_MS && !restartArmed) {
+    // Let go now: restart. Keep holding: reset.
+    restartArmed = true;
+    Serial.printf("[RESET] Let go now to restart, or keep holding %d s more to forget the owner and Wi-Fi.\n",
+                  (OWNER_RESET_HOLD_MS - RESTART_HOLD_MS) / 1000);
+  }
+}
+
+void onPanelRelease(int b, unsigned long held) {
+  PanelButton &p = panelBtns[b];
+  if (b == BTN_RESET && !p.holdDone) {
+    if (restartArmed) {
+      restartArmed = false;
+      restartBoard();
+      return;
+    }
+    BEEP(BEEP_CANCEL);
+    Serial.printf("[RESET] Let go after %lu ms - need %d ms. Not restarted.\n", held, RESTART_HOLD_MS);
+  } else if (b == BTN_POWER && !p.holdDone) {
+    BEEP(BEEP_CANCEL);
+    Serial.printf("[POWER] Let go after %lu ms - need %d ms. Cancelled.\n", held, POWER_HOLD_MS);
+  }
+  if (PANEL_DEBUG) Serial.printf("[PANEL] %s released after %lu ms\n", p.name, held);
+}
+
+void pollPanel() {
+  unsigned long now = millis();
+  if (PANEL_DEBUG && now - lastPanelStatus >= PANEL_STATUS_MS) {
+    lastPanelStatus = now;
+    Serial.printf("[PANEL] status: I2C %s (SDA %d, SCL %d) | MCP23017 %s at 0x%02X | last pins A=%s B=%s | power saving %s\n",
+                  panelWireOk ? "up" : "DOWN", PANEL_SDA, PANEL_SCL, panelOk ? "OK" : "NOT FOUND", panelAddr,
+                  bits8(panelLastRaw & 0xFF).c_str(), bits8(panelLastRaw >> 8).c_str(), powerSave ? "ON" : "off");
+  }
+  if (!panelOk) {
+    if ((long)(now - panelRetryAt) < 0) return;
+    panelRetryAt = now + PANEL_RETRY_MS;
+    panelTries++;
+    // Full bus scan on the first try and every 6th after (~30 s), so the log shows what's actually there.
+    bool verbose = PANEL_DEBUG && (panelTries == 1 || panelTries % 6 == 0);
+    int addr = i2cPing(PANEL_I2C_ADDR) ? PANEL_I2C_ADDR : panelScan(verbose);
+    if (verbose && addr == PANEL_I2C_ADDR) panelScan(true);
+    if (addr < 0) {
+      Serial.printf("[PANEL] No MCP23017 at 0x20-0x27 (try %d) - front panel buttons off, retrying in %d s.\n",
+                    panelTries, PANEL_RETRY_MS / 1000);
+      return;
+    }
+    if (addr != PANEL_I2C_ADDR) Serial.printf("[PANEL] Nothing at 0x%02X, but found 0x%02X - using that.\n", PANEL_I2C_ADDR, addr);
+    panelAddr = addr;
+    uint16_t gpio;
+    if (!panelInit() || !mcpRead16(MCP_GPIOA, gpio)) {
+      Serial.printf("[PANEL] Chip at 0x%02X answered but couldn't be set up (try %d) - retrying in %d s.\n",
+                    panelAddr, panelTries, PANEL_RETRY_MS / 1000);
+      return;
+    }
+    panelIdle = gpio;   // used when PANEL_ACTIVE_LOW is -1: this is what "not pressed" looks like
+    for (auto &b : panelBtns) {
+      b.raw = b.down = panelPressed(b, gpio);
+      b.rawSince = b.downAt = now;
+      b.holdDone = true;   // a button already down doesn't count until it's let go
+    }
+    panelOk = true;
+    panelTries = 0;
+    panelLastRaw = gpio;
+    lastPanelCheck = now;
+    Serial.printf("[PANEL] Front panel ready: MCP23017 at 0x%02X, SDA %d, SCL %d.\n", panelAddr, PANEL_SDA, PANEL_SCL);
+    printPanelRaw("Idle levels:", gpio);
+#if PANEL_ACTIVE_LOW == -1
+    Serial.println("[PANEL] Press = the opposite of these idle levels (learned now, so don't hold a button at start-up).");
+    for (auto &b : panelBtns)
+      if (!((gpio >> b.pin) & 1)) Serial.printf("[PANEL]   %s idles LOW: wired to 3.3 V? (pressed = HIGH)\n", b.name);
+#endif
+    return;
+  }
+
+  processBuzzer();
+  if (now - lastPanelPoll < PANEL_POLL_MS) return;
+  lastPanelPoll = now;
+
+  // A brown-out resets the chip: pull-ups off, so floating pins would read as presses. (IODIR resets to all
+  // inputs, which only the buzzer bit would show, and that's GPB7 - not readable on every chip.)
+  if (now - lastPanelCheck >= PANEL_CHECK_MS) {
+    lastPanelCheck = now;
+    uint16_t pu;
+    if (!mcpRead16(MCP_GPPUA, pu)) { panelLost("not answering"); return; }
+    if ((pu & MCP_CHECK_MASK) != (PANEL_DIR & MCP_CHECK_MASK)) {
+      if (PANEL_DEBUG) Serial.printf("[PANEL] GPPU reads 0x%04X, want 0x%04X\n", pu, PANEL_DIR);
+      panelLost("settings lost");
+      return;
+    }
+  }
+
+  uint16_t gpio;
+  if (!mcpRead16(MCP_GPIOA, gpio)) { panelLost("not answering"); return; }
+  if (PANEL_DEBUG && gpio != panelLastRaw) {
+    panelLastRaw = gpio;
+    printPanelRaw("Pins changed:", gpio);
+  }
+
+  for (int i = 0; i < BTN_COUNT; i++) {
+    PanelButton &b = panelBtns[i];
+    bool pressed = panelPressed(b, gpio);
+    if (pressed != b.raw) { b.raw = pressed; b.rawSince = now; }
+    if (pressed != b.down && now - b.rawSince >= PANEL_DEBOUNCE_MS) {
+      b.down = pressed;
+      if (pressed) { b.downAt = now; b.holdDone = false; onPanelPress(i); }
+      else { unsigned long held = now - b.downAt; onPanelRelease(i, held); b.holdDone = true; }
+    }
+    if (b.down && !b.holdDone) onPanelHeld(i, now - b.downAt);
+  }
+}
+
+void panelBegin() {
+  panelWireOk = Wire.begin(PANEL_SDA, PANEL_SCL, PANEL_I2C_HZ);
+  Wire.setTimeOut(20);   // a stuck bus must not stall the game loop
+  Serial.printf("[PANEL] I2C %s on SDA %d, SCL %d at %d Hz. Looking for the MCP23017 at 0x%02X...\n",
+                panelWireOk ? "started" : "FAILED to start (are these pins valid on this chip?)", PANEL_SDA, PANEL_SCL,
+                PANEL_I2C_HZ, PANEL_I2C_ADDR);
+  panelRetryAt = millis();
+  pollPanel();
+}
+
+// ================= BLE SETUP (Nordic UART) =================
+std::string bleBuf;
+NimBLEServer* bleServer = nullptr;
+NimBLECharacteristic* bleTx = nullptr;
+
+// Answers the app, so it knows the result instead of guessing from the connection dropping.
+void bleReply(const char* msg) {
+  Serial.printf("[SETUP] -> app: %s\n", msg);
+  if (!bleTx) return;
+  bleTx->setValue(std::string(msg) + "\n");
+  bleTx->notify();
+}
+
+// Ends the Bluetooth link properly, so the phone sees it at once (a bare restart takes it up to ~20 s to notice).
+void bleDisconnectAll() {
+  if (!bleServer) return;
+  for (uint16_t handle : bleServer->getPeerDevices()) bleServer->disconnect(handle);
+  delay(300);
+}
+
+#define WIFI_SCAN_MAX 25   // networks sent to the app, strongest first
+
+// `SCAN` from the app: the networks this board can see, so the owner picks one instead of typing its name. Only
+// what the board itself hears is listed (2.4 GHz, in range), which is what it can join.
+//   SCAN:START, then NET:<rssi>:<secure 0|1>:<ssid> per network (the name last: it may contain ':'), SCAN:END:<count>
+// The same name from several access points (mesh, repeaters) is listed once, at its best signal. Hidden networks
+// (no name) are left out: the app offers typing a name for those.
+void showUpdate();
+
+void scanWifiForApp() {
+  bleReply("SCAN:START");
+  setupStage = SS_SCANNING;
+  showUpdate();   // the scan blocks for a few seconds: say so first
+  WiFi.mode(WIFI_STA);
+  WiFi.disconnect(false);
+  int n = WiFi.scanNetworks();   // blocks ~2-5 s; Bluetooth keeps running on its own task
+  Serial.printf("[SETUP] Wi-Fi scan: %d networks\n", n);
+
+  struct Net { String ssid; int rssi; bool secure; };
+  std::vector<Net> nets;
+  for (int i = 0; i < n; i++) {
+    String ssid = WiFi.SSID(i);
+    if (ssid.length() == 0) continue;
+    int rssi = WiFi.RSSI(i);
+    bool secure = WiFi.encryptionType(i) != WIFI_AUTH_OPEN;
+    auto same = std::find_if(nets.begin(), nets.end(), [&](const Net& x) { return x.ssid == ssid; });
+    if (same == nets.end()) nets.push_back(Net{ssid, rssi, secure});
+    else if (rssi > same->rssi) *same = Net{ssid, rssi, secure};
+  }
+  WiFi.scanDelete();
+  std::sort(nets.begin(), nets.end(), [](const Net& a, const Net& b) { return a.rssi > b.rssi; });
+  if (nets.size() > WIFI_SCAN_MAX) nets.resize(WIFI_SCAN_MAX);
+
+  for (const Net& net : nets) {
+    String line = "NET:" + String(net.rssi) + ":" + (net.secure ? "1" : "0") + ":" + net.ssid;
+    bleReply(line.c_str());
+    delay(25);   // one notification at a time, so none is dropped
+  }
+  bleReply(("SCAN:END:" + String(nets.size())).c_str());
+}
+
+class RxCallbacks : public NimBLECharacteristicCallbacks {
+  void onWrite(NimBLECharacteristic* c, NimBLEConnInfo& connInfo) override {
+    std::string v = c->getValue();
+    for (char ch : v) {
+      if (ch == '\n') {
+        char line[160] = {0};
+        strncpy(line, bleBuf.c_str(), sizeof(line) - 1);
+        xQueueSend(bleLineQueue, line, 0);
+        bleBuf.clear();
+      } else if (ch != '\r' && bleBuf.length() < 159) {
+        bleBuf += ch;
+      }
+    }
+  }
+};
+
+void runSetupMode(bool haveCreds) {
+  Serial.println("\n[SETUP] BLE onboarding mode. Waiting for owner app...");
+  bleLineQueue = xQueueCreate(8, 160);
+
+  String name = "Board-" + boardId.substring(12, 14) + boardId.substring(15, 17);
+  bleName = name;
+  bootPhase = BP_SETUP;
+  setupAfterWifiFail = haveCreds;
+  setupStage = SS_WAITING;
+  NimBLEDevice::init(name.c_str());
+  bleServer = NimBLEDevice::createServer();
+  NimBLEService* svc = bleServer->createService(NUS_SERVICE_UUID);
+  NimBLECharacteristic* rx = svc->createCharacteristic(NUS_RX_UUID, NIMBLE_PROPERTY::WRITE | NIMBLE_PROPERTY::WRITE_NR);
+  rx->setCallbacks(new RxCallbacks());
+  bleTx = svc->createCharacteristic(NUS_TX_UUID, NIMBLE_PROPERTY::NOTIFY);
+  svc->start();
+
+  NimBLEAdvertising* adv = NimBLEDevice::getAdvertising();
+  NimBLEAdvertisementData advData;
+  advData.setFlags(BLE_HS_ADV_F_DISC_GEN | BLE_HS_ADV_F_BREDR_UNSUP);
+  advData.addServiceUUID(NUS_SERVICE_UUID);
+  adv->setAdvertisementData(advData);
+  NimBLEAdvertisementData scanData;
+  scanData.setName(name.c_str());
+  adv->setScanResponseData(scanData);
+  adv->start();
+  Serial.printf("[SETUP] Advertising as %s\n", name.c_str());
+
+  ensureSecret();
+  printQr();
+
+  bool authed = false;
+  unsigned long restartAt = 0;
+  unsigned long enteredAt = millis();
+  unsigned long authFailAt = 0;
+  setupEnteredAt = enteredAt;
+
+  while (true) {
+    pollPanel();   // SW8 (restart / reset) works during Bluetooth setup
+    char line[160];
+    if (xQueueReceive(bleLineQueue, line, pdMS_TO_TICKS(50)) == pdTRUE) {
+      String l = String(line);
+      l.trim();
+      if (l.startsWith("AUTH:")) {
+        authed = (l.substring(5) == SETUP_PASSWORD);
+        authFailAt = authed ? 0 : millis();
+        Serial.printf("[SETUP] AUTH %s\n", authed ? "OK" : "FAILED");
+        bleReply(authed ? "AUTH:OK" : "AUTH:FAIL");
+      } else if (!authed) {
+        Serial.println("[SETUP] Ignored line (not authenticated)");
+        bleReply("ERR:AUTH");
+      } else if (l == "SCAN") {
+        scanWifiForApp();
+      } else {
+        // SSID:<ssid>,PASS:<password>[,USER:<userId>]   or   USER:<userId>
+        int start = 0;
+        bool gotSsid = false;
+        while (start <= (int)l.length()) {
+          int comma = l.indexOf(',', start);
+          String tok = (comma == -1) ? l.substring(start) : l.substring(start, comma);
+          if (tok.startsWith("SSID:")) { prefs.putString("ssid", tok.substring(5)); gotSsid = true; }
+          else if (tok.startsWith("PASS:")) prefs.putString("pass", tok.substring(5));
+          else if (tok.startsWith("USER:")) { prefs.putString("userId", tok.substring(5)); Serial.println("[SETUP] Owner id saved."); }
+          if (comma == -1) break;
+          start = comma + 1;
+        }
+        if (gotSsid) {
+          // A new setup: the next device_reg says so, which is how the backend tells it from a board its
+          // owner removed while it was offline (that one is turned away). Cleared once the backend confirms.
+          prefs.putBool("fresh", true);
+          Serial.printf("[SETUP] Wi-Fi saved (SSID: %s). Restarting...\n", prefs.getString("ssid", "").c_str());
+          bleReply(prefs.getString("userId", "").length() ? "SAVED" : "SAVED:NO_OWNER");
+          // Grace so the app's last Bluetooth write is acknowledged (and for a trailing USER: line).
+          restartAt = millis() + 2500;
+        } else if (l.startsWith("USER:")) {
+          bleReply("SAVED");
+        } else {
+          bleReply("ERR:FORMAT");
+        }
+      }
+    }
+    // What the display shows: the app's progress through setup.
+    bool appConnected = bleServer->getConnectedCount() > 0;
+    if (restartAt) setupStage = SS_SAVED;
+    else if (!appConnected) setupStage = SS_WAITING;
+    else if (authFailAt && millis() - authFailAt < 4000) setupStage = SS_AUTH_FAIL;
+    else setupStage = authed ? SS_AUTHED : SS_APP;
+    if (millis() - lastDisplayRefresh > DISPLAY_REFRESH_MS) {
+      showUpdate();
+      lastDisplayRefresh = millis();
+    }
+
+    if (restartAt && (long)(millis() - restartAt) >= 0) {
+      bleDisconnectAll();
+      ESP.restart();
+    }
+    if (haveCreds && !restartAt && millis() - enteredAt > SETUP_RETRY_MS) {
+      Serial.println("[SETUP] No new credentials, retrying saved Wi-Fi...");
+      bleDisconnectAll();
+      ESP.restart();
+    }
+  }
+}
+
+// ================= MQTT =================
+// Events that matter (game results, sync results, test reports) are kept while MQTT is down and sent
+// when it's back, so a Wi-Fi drop during a game doesn't lose its score. Live sensor data isn't kept.
+void queueOutgoing(const String &topic, const String &payload, const String &type) {
+  if (type == "score_update") {
+    // Only the latest score matters.
+    for (auto &o : outbox)
+      if (o.type == "score_update") { o.payload = payload; return; }
+  }
+  if (outbox.size() >= OUTBOX_MAX) outbox.erase(outbox.begin());
+  outbox.push_back({topic, payload, type});
+  Serial.printf("[MQTT] Offline, kept for later: %s\n", payload.c_str());
+}
+
+void flushOutbox() {
+  if (outbox.empty()) return;
+  Serial.printf("[MQTT] Sending %d kept message(s)\n", (int)outbox.size());
+  for (auto &o : outbox) mqtt.publish(o.topic.c_str(), (const uint8_t *)o.payload.c_str(), o.payload.length(), false);
+  outbox.clear();
+}
+
+void publishJson(const String &topic, JsonDocument &doc, bool retained) {
+  String out;
+  serializeJson(doc, out);
+  String type = doc["type"] | "";
+  bool isIr = (type == "irSensorData");
+  if (!mqtt.connected()) {
+    if (!isIr) queueOutgoing(topic, out, type);
+    return;
+  }
+  if (!mqtt.publish(topic.c_str(), (const uint8_t *)out.c_str(), out.length(), retained)) {
+    Serial.printf("[MQTT] Publish failed (%d bytes): %s\n", out.length(), type.c_str());
+    if (!isIr) queueOutgoing(topic, out, type);
+    return;
+  }
+  if (!isIr || !quietData) Serial.printf("[MQTT ->] %s %s\n", topic.c_str(), out.c_str());
+}
+
+void publishSessionEvent(JsonDocument &doc) {
+  doc["session_id"] = sessionId;
+  publishJson(tEvents, doc, false);
+}
+
+// The player is told why something they asked for didn't happen. `sid`: the session the command was for
+// (it may not be the one this board holds).
+void publishGameError(const char *reason, const String &sid) {
+  if (sid.length() == 0) return;
+  JsonDocument doc;
+  doc["type"] = "game_error";
+  doc["reason"] = reason;
+  doc["session_id"] = sid;
+  publishJson(tEvents, doc, false);
+}
+
+void publishGameError(const char *reason) { publishGameError(reason, sessionId); }
+
+void publishDeviceReg() {
+  if (userId.length() == 0) {
+    Serial.println("[MQTT] No owner userId stored - device_reg skipped.");
+    return;
+  }
+  JsonDocument doc;
+  doc["type"] = "device_reg";
+  doc["userId"] = userId;
+  doc["deviceSecret"] = deviceSecret;
+  doc["name"] = BOARD_NAME;
+  doc["fresh"] = prefs.getBool("fresh", false);
+  // Reset with SW8 since it was last registered: the backend releases it from its old owner first.
+  if (prefs.getBool("wasReset", false)) doc["reset"] = true;
+  doc["fw"] = FW_VERSION;   // so a newly set-up board's version is known as soon as it's registered
+  publishJson(tReg, doc, false);
+}
+
+const char *stateName() {
+  switch (gameState) {
+    case G_SESSION: return "session";
+    case G_PRESET:  return "preset";
+    case G_RUNNING: return "running";
+    case G_PAUSED:  return "paused";
+    default:        return "idle";
+  }
+}
+
+// After every (re)connect: which session the board holds and what it's doing. The backend uses it to
+// catch up (a game lost to a restart, a session it ended while the board was away, layout changes).
+void publishBoardState() {
+  JsonDocument doc;
+  doc["type"] = "board_state";
+  doc["state"] = stateName();
+  doc["session_id"] = sessionId;
+  doc["boot"] = firstConnectSinceBoot;
+  doc["fw"] = FW_VERSION;
+  String out;
+  serializeJson(doc, out);
+  mqtt.publish(tStatus.c_str(), (const uint8_t *)out.c_str(), out.length(), false);
+  Serial.printf("[MQTT ->] %s %s\n", tStatus.c_str(), out.c_str());
+}
+
+// Modules not yet added that are in pairing mode right now (their BOOT button held 3 s).
+std::vector<int> modulesInPairing() {
+  std::vector<int> out;
+  for (size_t i = 0; i < slaves.size(); i++)
+    if (!slaves[i].registered && slaves[i].pairReqAt && millis() - slaves[i].pairReqAt < PAIR_ACTIVE_MS) out.push_back(i);
+  return out;
+}
+
+// While pairing mode is on, tells the backend (and so the owner app) which modules are in pairing mode, whenever
+// that changes: one = the module to add; more = the owner has to turn pairing mode off on the others.
+void reportPairing() {
+  if (!pairingMode) return;
+  std::vector<int> list = modulesInPairing();
+  String key;
+  for (int i : list) key += slaves[i].id + ",";
+  if (key == reportedPairing) return;
+  reportedPairing = key;
+  JsonDocument doc;
+  doc["type"] = "pairing_candidates";
+  JsonArray ids = doc["hardwareIds"].to<JsonArray>();
+  for (int i : list) ids.add(slaves[i].id);
+  doc["moduleType"] = MODULE_TYPE;
+  publishJson(tEvents, doc, false);
+  Serial.printf("[PAIR] %d module(s) in pairing mode\n", (int)list.size());
+}
+
+void publishModulesDiscovered(const String &id) {
+  JsonDocument doc;
+  doc["type"] = "modulesDiscovered";
+  doc["hardwareIds"].add(id);
+  doc["moduleType"] = MODULE_TYPE;
+  publishJson(tEvents, doc, false);
+}
+
+void publishModuleState(int i) {
+  JsonDocument doc;
+  doc["type"] = "Module_state_changed";
+  doc["hardwareId"] = slaves[i].id;
+  doc["isActive"] = slaves[i].active;
+  publishJson(tEvents, doc, false);
+}
+
+void publishSyncResult(const char *status) {
+  JsonDocument doc;
+  doc["type"] = "Sync_result";
+  doc["status"] = status;
+  publishJson(tSyncResult, doc, false);
+}
+
+void onMqttMessage(char *topic, byte *payload, unsigned int len);
+
+void mqttConnect() {
+  if (mqtt.connected() || WiFi.status() != WL_CONNECTED) return;
+  if (lastMqttAttempt && millis() - lastMqttAttempt < mqttRetryMs) return;
+  lastMqttAttempt = millis();
+
+  Serial.printf("[MQTT] Connecting to %s:%d ...\n", MQTT_HOST, MQTT_PORT);
+  const char *will = "{\"type\":\"presence\",\"online\":false}";
+  if (mqtt.connect(boardId.c_str(), MQTT_USER, MQTT_PASSWORD, tStatus.c_str(), 1, true, will)) {
+    Serial.println("[MQTT] Connected.");
+    mqttRetryMs = MQTT_RETRY_MIN_MS;
+    mqtt.subscribe(tCmd.c_str(), 1);
+    mqtt.subscribe(tCmdSync.c_str(), 1);
+    mqtt.publish(tStatus.c_str(), "{\"type\":\"presence\",\"online\":true}", true);
+    // Kept results first: a game that finished while offline must reach the backend before the board
+    // says it's idle, or the backend would take the game as lost.
+    flushOutbox();
+    publishBoardState();
+    publishDeviceReg();
+    regState = userId.length() ? REG_PENDING : REG_NONE;
+    regSentAt = millis();
+    for (int i : registeredOrder()) publishModuleFw(i);   // learned while the connection was down
+    publishModuleStatus();   // which modules answer, for the owner app
+    reportOtaOutcome();   // after restarting into an update: whether it's really running
+    firstConnectSinceBoot = false;
+  } else {
+    // Back off, so a broker that's down doesn't stall the game loop every few seconds.
+    mqttRetryMs = min((unsigned long)MQTT_RETRY_MAX_MS, mqttRetryMs * 2);
+    Serial.printf("[MQTT] Connect failed, state=%d, next try in %lus\n", mqtt.state(), mqttRetryMs / 1000);
+  }
+}
+
+// ================= GAME =================
+// Holes are numbered across the active modules, in module order, each module's holes by sensor number.
+// The player app numbers them the same way when routes are made, so route hole N is the same hole here.
+void buildHoleMap() {
+  holeMap.clear();
+  for (int i : registeredOrder()) {
+    if (!slaves[i].active) continue;
+    for (int s : parseLayout(slaves[i].layout)) {
+      HoleRef h = {i, s};
+      holeMap.push_back(h);
+    }
+  }
+}
+
+bool moduleAlive(int i) {
+  return slaves[i].lastSeen && millis() - slaves[i].lastSeen < MODULE_LOST_MS;
+}
+
+// A hole can be the target if its module is switched on and answering. Steps on other holes are skipped.
+bool holePlayable(int hole) {
+  if (hole < 0 || hole >= (int)holeMap.size()) return false;
+  int i = holeMap[hole].slave;
+  return slaves[i].registered && slaves[i].active && moduleAlive(i);
+}
+
+// Can go below zero: wrong holes and wrong hands cost points.
+int currentScore() {
+  long s = (long)correctHits * POINTS_CORRECT - (long)wrongHits * POINTS_WRONG;
+  if (s < -1000000) s = -1000000;
+  if (s > 1000000) s = 1000000;
+  return s;
+}
+
+unsigned long elapsedMs() {
+  unsigned long paused = pausedAccumMs + (gameState == G_PAUSED ? millis() - pauseStartMs : 0);
+  return millis() - gameStartMs - paused;
+}
+
+unsigned long elapsedSec() {
+  return elapsedMs() / 1000;
+}
+
+// The game time for the display, to hundredths of a second: "1.20s", "59.99s", then "1:05.43" and "12:05.43".
+String formatGameTime(unsigned long ms) {
+  unsigned long totalSec = ms / 1000, cs = (ms % 1000) / 10;
+  unsigned long min = totalSec / 60, sec = totalSec % 60;
+  char buf[16];
+  if (min == 0) snprintf(buf, sizeof buf, "%lu.%02lus", sec, cs);
+  else snprintf(buf, sizeof buf, "%lu:%02lu.%02lu", min, sec, cs);
+  return String(buf);
+}
+
+void stopGameHardware() {
+  for (int i : registeredOrder()) {
+    slaves[i].streaming = false;
+    sendTo(i, "SENSOR:OFF");
+    sendTo(i, "LED:-1");
+  }
+  litSlave = -1;
+}
+
+void endSession() {
+  gameState = G_IDLE;
+  sessionId = "";
+  route.clear();
+  presetName = "";
+  curCourse = "Select Preset";
+}
+
+void finishGame() {
+  JsonDocument doc;
+  doc["type"] = "session_end";
+  doc["final_score"] = currentScore();
+  doc["correct"] = correctHits;
+  doc["wrong"] = wrongHits;
+  doc["time"] = elapsedSec();
+  publishSessionEvent(doc);
+  TimeMs = elapsedMs();   // the exact finishing time stays on the display, not the last refresh's
+  stopGameHardware();
+  isGameEnd = !powerSave; // show the post-game screen (not while asleep)
+  GAME_BEEP(BEEP_GAME_END);
+  gameEndTime = millis();
+  endSession();
+  Serial.println("[GAME] Finished.");
+}
+
+// "LED:<sensor>" plus the hand to use: ":L" left (red), ":R" right (blue). Slaves without colour support show green.
+String ledCommand(int sensor, const String &hand) {
+  String cmd = "LED:" + String(sensor);
+  if (hand == "0") cmd += ":L";
+  else if (hand == "1") cmd += ":R";
+  return cmd;
+}
+
+void showStep() {
+  while (stepIdx < route.size() && !holePlayable(route[stepIdx].hole)) {
+    Serial.printf("[GAME] Skipping step %d (hole %d not available)\n", (int)stepIdx, route[stepIdx].hole);
+    stepIdx++;
+  }
+  if (stepIdx >= route.size()) { finishGame(); return; }
+
+  HoleRef h = holeMap[route[stepIdx].hole];
+  if (litSlave >= 0 && litSlave != h.slave) sendTo(litSlave, "LED:-1");
+  sendTo(h.slave, ledCommand(h.sensor, route[stepIdx].hand));
+  litSlave = h.slave;
+  lastProgressMs = millis();
+  Serial.printf("[GAME] Step %d/%d -> hole %d (S%d sensor %d, hand %s)\n", (int)stepIdx + 1, (int)route.size(),
+                route[stepIdx].hole, h.slave + 1, h.sensor, route[stepIdx].hand.c_str());
+}
+
+void publishScore() {
+  JsonDocument doc;
+  doc["type"] = "score_update";
+  doc["score"] = currentScore();
+  doc["correct"] = correctHits;
+  doc["wrong"] = wrongHits;
+  publishSessionEvent(doc);
+}
+
+// `hand`: "1" right, "0" left (see detectPeg). Every peg ends the step, so a route of N steps is exactly
+// N rounds: right hole + right hand = point; right hole + wrong hand, or a wrong hole = minus.
+void onHit(int slave, int sensor, const String &hand) {
+  if (gameState != G_RUNNING || !gameReady) return;
+  if (!slaves[slave].registered || !slaves[slave].active) return;
+  if (stepIdx >= route.size() || !holePlayable(route[stepIdx].hole)) return;
+  if (millis() - lastHitMs < HIT_DEBOUNCE_MS) return;
+  lastHitMs = millis();
+  lastProgressMs = millis();   // any peg counts as activity for the step timeout
+
+  HoleRef h = holeMap[route[stepIdx].hole];
+  const String &want = route[stepIdx].hand;
+  bool rightHole = h.slave == slave && h.sensor == sensor;
+  if (rightHole && (want.length() == 0 || want == hand)) {
+    correctHits++;
+    GAME_BEEP(BEEP_HIT_OK);
+    Serial.printf("[GAME] Correct! S%d sensor %d, hand %s\n", slave + 1, sensor, hand.c_str());
+  } else if (rightHole) {
+    wrongHits++;
+    GAME_BEEP(BEEP_HIT_WRONG);
+    Serial.printf("[GAME] Wrong hand: S%d sensor %d (wanted %s, got %s)\n", slave + 1, sensor, want.c_str(), hand.c_str());
+  } else {
+    wrongHits++;
+    GAME_BEEP(BEEP_HIT_WRONG);
+    Serial.printf("[GAME] Wrong hole: S%d sensor %d (wanted S%d sensor %d)\n", slave + 1, sensor, h.slave + 1, h.sensor);
+  }
+  publishScore();
+  stepIdx++;
+  showStep();
+}
+
+bool rangesSet() { return rangeLeft >= 0; }
+
+// "Set left" / "Set right" in the owner app's sensor test (set_peg_thresholds). The app only sends thresholds, so
+// what it means is read from them: the board reports rightUp = false and every empty value as 0 (irSensorData),
+// which makes "Set right" send rightUp = true and "Set left" send rightUp = false. "Reset" sends both at
+// DEFAULT_PEG_THRESHOLD with rightUp = true: the left range is cleared. Only "Set left" is used: the left centre is
+// the live reading of the hole the stick is in (the sensor furthest from its empty value, on a module in the sensor
+// test). Right is everything outside the left range, so "Set right" changes nothing.
+void onSetPegThresholds(JsonDocument &doc) {
+  int right = doc["right"] | -1, left = doc["left"] | -1;
+  bool up = doc["rightUp"] | true;
+  if (right == DEFAULT_PEG_THRESHOLD && left == DEFAULT_PEG_THRESHOLD && up) {
+    rangeLeft = -1;
+    prefs.putInt("rangeL", -1);
+    Serial.println("[PEG] Left range cleared (Reset): back to above/below empty.");
+    return;
+  }
+  if (up) {
+    // "Set right": nothing to set, right is any stick outside the left range. The error buzz says it did nothing.
+    Serial.println("[PEG] Set right ignored: only the left hand is set; any other stick counts as right.");
+    BEEP(BEEP_ERROR);
+    return;
+  }
+  int bestMove = 0, bestValue = -1, bestSlave = -1, bestSensor = -1;
+  for (int i = 0; i < (int)slaves.size(); i++) {
+    Slave &sl = slaves[i];
+    if (!sl.irForward) continue;
+    for (int k = 0; k < MAX_SENSORS; k++) {
+      if (!sl.baseReady[k] || sl.histN[k] < 3) continue;
+      int *h = sl.hist[k];
+      int v = max(min(h[0], h[1]), min(max(h[0], h[1]), h[2]));   // current median
+      int move = abs(v - sl.baseline[k]);
+      if (move > bestMove) { bestMove = move; bestValue = v; bestSlave = i; bestSensor = k; }
+    }
+  }
+  // The owner app can't show the board's answer, so the buzzer gives it: a tick when the hand is set, brrrr when not.
+  if (bestValue < 0 || bestMove < PEG_MIN_MOVE) {
+    Serial.printf("[PEG] Set left refused: no stick found in a hole of a module in the sensor test (biggest move %d).\n",
+                  bestMove);
+    BEEP(BEEP_ERROR);
+    return;
+  }
+  rangeLeft = bestValue;
+  prefs.putInt("rangeL", bestValue);
+  Serial.printf("[PEG] Left hand set from S%d sensor %d: reading %d -> left up to %d, right above\n",
+                bestSlave + 1, bestSensor, bestValue, bestValue + rangeHalf);
+  BEEP(BEEP_HIT_OK);
+}
+
+// The hand a stick's reading means once the left value is set: left up to PEG_RANGE_HALF above it (left sticks
+// read lower, so anything below it is left too), right above that.
+int handInRange(int v) { return v <= rangeLeft + rangeHalf ? -1 : 1; }
+
+// The owner's padding (set_peg_padding, or with a layout sync): how far above the left value still counts as left.
+void setPegPadding(int padding) {
+  int v = constrain(padding, PEG_PADDING_MIN, PEG_PADDING_MAX);
+  if (v == rangeHalf) return;
+  rangeHalf = v;
+  prefs.putInt("rangeH", v);
+  Serial.printf("[PEG] Padding set to %d: left up to %d, right above.\n", v, rangesSet() ? rangeLeft + v : v);
+}
+
+// How much a sensor reading may wobble and still count as steady.
+int noiseBand() { return rangesSet() ? PEG_RANGE_BAND : max(8, min(pegRight, pegLeft) / 3); }
+
+// Median of the sensor's last 3 readings: one spike (LED flicker, electrical noise) can't move it.
+// -1 until there are 3 readings.
+int medianReading(Slave &sl, int s, int v) {
+  int *h = sl.hist[s];
+  h[0] = h[1]; h[1] = h[2]; h[2] = v;
+  if (sl.histN[s] < 3) sl.histN[s]++;
+  if (sl.histN[s] < 3) return -1;
+  return max(min(h[0], h[1]), min(max(h[0], h[1]), h[2]));
+}
+
+// Peg detection for one reading, used by games and by the owner's sensor test alike. Returns +1 (right
+// hand) / -1 (left hand) when a new peg goes in, otherwise 0; sl.pegDir[s] holds the peg in the hole now.
+//  1. Readings are median-filtered (medianReading).
+//  2. Starting value: BASELINE_SAMPLES readings in a row that agree within noiseBand(), averaged. If they
+//     don't agree (a hand moving over the hole) it starts again, so a passing hand or a peg on its way in
+//     can't become "empty". A sensor that's never steady gets its average after BASELINE_MAX_MS.
+//  3. A reading pegRight above / pegLeft below the starting value means something is going in. The hand is
+//     decided once the reading has settled (two readings in a row within noiseBand()), not on the way in -
+//     the stick, and the hand holding it, can push the reading either way before the stick is home.
+//     If it drops back near empty first, it was a hand passing by: nothing counts.
+//  4. A peg is out once the reading is back within half the threshold. For PEG_COOLDOWN_MS after that, the
+//     hole ignores readings: a stick coming out can swing past empty to the other side.
+int detectPeg(Slave &sl, int s, int raw) {
+  int v = medianReading(sl, s, raw);
+  if (v < 0) return 0;
+  unsigned long now = millis();
+  int band = noiseBand();
+
+  if (!sl.baseReady[s]) {
+    if (sl.baseN[s] == 0) { sl.baseSum[s] = 0; sl.baseMin[s] = v; sl.baseMax[s] = v; }
+    sl.baseSum[s] += v;
+    sl.baseMin[s] = min(sl.baseMin[s], v);
+    sl.baseMax[s] = max(sl.baseMax[s], v);
+    if (++sl.baseN[s] < BASELINE_SAMPLES) return 0;
+    bool steady = sl.baseMax[s] - sl.baseMin[s] <= band;
+    if (steady || now - sl.measureFrom >= BASELINE_MAX_MS) {
+      sl.baseline[s] = sl.baseSum[s] / BASELINE_SAMPLES;
+      sl.baseReady[s] = true;
+      if (!steady) Serial.printf("[PEG] %s sensor %d never read steady (moved %d) - using its average %d\n",
+                                 sl.id.c_str(), s, sl.baseMax[s] - sl.baseMin[s], sl.baseline[s]);
+    } else {
+      sl.baseN[s] = 0;   // something moved: measure again
+    }
+    return 0;
+  }
+
+  int d = v - sl.baseline[s];
+
+  if (sl.pegDir[s]) {
+    int release = rangesSet() ? PEG_MIN_MOVE / 2 : (sl.pegDir[s] > 0 ? pegRight : pegLeft) / 2;
+    if (abs(d) < release) {
+      sl.pegDir[s] = 0;
+      sl.quietUntil[s] = now + PEG_COOLDOWN_MS;
+    }
+    return 0;
+  }
+
+  // Which hand this reading means. With the left value set (sensor test): once it's moved PEG_MIN_MOVE from empty,
+  // left up to rangeLeft + rangeHalf, right above. Before that: above empty is right, below is left.
+  int dir;
+  if (rangesSet()) {
+    dir = abs(d) >= PEG_MIN_MOVE ? handInRange(v) : 0;
+  } else {
+    int upThr = rightUp ? pegRight : pegLeft;
+    int downThr = rightUp ? pegLeft : pegRight;
+    int moved = d >= upThr ? 1 : d <= -downThr ? -1 : 0;
+    dir = moved == 0 ? 0 : ((moved > 0) == rightUp ? 1 : -1);   // +1 right hand, -1 left hand
+  }
+
+  if (!sl.moving[s]) {
+    if (dir == 0) {
+      // Empty hole: follow slow changes (room light, warm-up) so they can't build up into a false peg.
+      if (abs(d) < band) sl.baseline[s] += d / 8;
+      return 0;
+    }
+    if ((long)(now - sl.quietUntil[s]) < 0) return 0;
+    sl.moving[s] = true;
+    sl.moveDir[s] = dir;
+    sl.movePrev[s] = v;
+    sl.moveSince[s] = now;
+    return 0;
+  }
+
+  if (dir == 0) {
+    // Back near empty (a hand passing over), or never got past the threshold again: not a peg.
+    int near = rangesSet() ? PEG_MIN_MOVE / 2 : min(pegRight, pegLeft) / 2;
+    if (abs(d) < near || now - sl.moveSince[s] >= PEG_SETTLE_MAX_MS) sl.moving[s] = false;
+    sl.movePrev[s] = v;
+    return 0;
+  }
+  if (dir != sl.moveDir[s]) {
+    // Into the other hand's range (a stick on its way in can pass through it): settle there first.
+    sl.moveDir[s] = dir;
+    sl.movePrev[s] = v;
+    sl.moveSince[s] = now;
+    return 0;
+  }
+  bool settled = abs(v - sl.movePrev[s]) <= band;
+  sl.movePrev[s] = v;
+  if (!settled && now - sl.moveSince[s] < PEG_SETTLE_MAX_MS) return 0;
+
+  sl.moving[s] = false;
+  sl.pegDir[s] = dir;
+  Serial.printf("[PEG] %s sensor %d: %s hand (empty %d, now %d, moved %+d%s)\n", sl.id.c_str(), s,
+                dir > 0 ? "RIGHT" : "LEFT", sl.baseline[s], v, d, rangesSet() ? ", by range" : "");
+  return dir;
+}
+
+// Every sensor the game reads has its starting value.
+bool startingValuesReady() {
+  for (int i : registeredOrder()) {
+    if (!slaves[i].streaming) continue;
+    for (int s : parseLayout(slaves[i].layout))
+      if (!slaves[i].baseReady[s]) return false;
+  }
+  return true;
+}
+
+void finishSelfTest();
+
+void startGame() {
+  if (sessionId.length() == 0) { Serial.println("[GAME] start_game without a session - ignored."); publishGameError("no_session"); return; }
+  if (gameLive()) { Serial.println("[GAME] start_game while a game is running - ignored."); return; }
+  if (otaActive()) { Serial.println("[GAME] start_game during a firmware update - refused."); publishGameError("updating"); return; }
+  if (selfTest.running) finishSelfTest();
+  buildHoleMap();
+  if (holeMap.empty()) {
+    Serial.println("[GAME] No holes (no active modules with a layout) - cannot start.");
+    publishGameError("no_holes");
+    return;
+  }
+
+  if (route.empty()) {
+    Serial.println("[GAME] No preset loaded - using random route.");
+    for (int k = 0; k < RANDOM_ROUTE_STEPS; k++) {
+      Step s = {(int)(esp_random() % holeMap.size()), ""};
+      route.push_back(s);
+    }
+  }
+
+  for (int i : registeredOrder()) {
+    Slave &s = slaves[i];
+    s.irForward = false;
+    s.testUntil = 0;
+    s.ledOffAt = 0;
+    resetReadings(s);
+    if (!s.active || s.layout.length() == 0) { s.streaming = false; sendTo(i, "SENSOR:OFF"); sendTo(i, "LED:-1"); continue; }
+    s.streaming = true;
+    // Its readings keep it "alive" from here; this covers the moment before the first one arrives.
+    s.lastSeen = millis();
+    sendTo(i, "SYNC:" + s.layout);
+    sendTo(i, "LED:-1");
+    sendTo(i, "SENSOR:ON");
+  }
+
+  stepIdx = 0;
+  correctHits = 0;
+  wrongHits = 0;
+  gameStartMs = millis();
+  pausedAccumMs = 0;
+  lastHitMs = 0;
+  lastProgressMs = millis();
+  litSlave = -1;
+  gameState = G_RUNNING;
+  gameReady = false;
+  goAt = 0;
+  readyBy = millis() + BASELINE_MAX_MS + 1000;   // a module that never reports can't hold the game up
+  Serial.println("[GAME] Measuring the sensors before the first hole lights...");
+
+  JsonDocument doc;
+  doc["type"] = "session_started";
+  publishSessionEvent(doc);
+  // The first hole lights from checkGame(), once every sensor has its starting value.
+}
+
+// Starting values are measured: light the first hole and start the clock.
+void beginPlay() {
+  gameReady = true;
+  gameStartMs = millis();
+  pausedAccumMs = 0;
+  lastProgressMs = millis();
+  if (!startingValuesReady()) Serial.println("[GAME] Some sensors never reported - starting anyway.");
+  showStep();
+}
+
+void pauseGame() {
+  if (gameState != G_RUNNING) return;
+  if (!gameReady && goAt) {
+    // Paused mid-countdown: it starts again from 3 on resume.
+    goAt = 0;
+    stopBeep();
+  }
+  gameState = G_PAUSED;
+  pauseStartMs = millis();
+  if (litSlave >= 0) sendTo(litSlave, "LED:-1");
+  JsonDocument doc;
+  doc["type"] = "pause_game";
+  publishSessionEvent(doc);
+}
+
+void resumeGame() {
+  if (gameState != G_PAUSED) return;
+  pausedAccumMs += millis() - pauseStartMs;
+  gameState = G_RUNNING;
+  // Modules were quiet while paused (no hits counted); give them a moment before calling them gone.
+  for (int i : registeredOrder()) if (slaves[i].streaming) slaves[i].lastSeen = millis();
+  JsonDocument doc;
+  doc["type"] = "resume_game";
+  publishSessionEvent(doc);
+  if (gameReady) showStep();
+}
+
+void checkGame() {
+  if (gameState != G_RUNNING) return;
+  if (!gameReady) {
+    if (!goAt) {
+      // Every sensor has its starting value: count down, then go.
+      if (startingValuesReady() || (long)(millis() - readyBy) >= 0) {
+        goAt = millis() + (unsigned long)COUNTDOWN_STEPS * COUNTDOWN_STEP_MS;
+        GAME_BEEP(BEEP_GAME_START);
+        Serial.println("[GAME] Sensors ready - countdown 3, 2, 1, GO.");
+      }
+    } else if ((long)(millis() - goAt) >= 0) {
+      Serial.println("[GAME] GO!");
+      beginPlay();
+    }
+    return;
+  }
+  if (millis() - lastProgressMs > STEP_TIMEOUT_MS) {
+    Serial.println("[GAME] Timeout - abandoned.");
+    GAME_BEEP(BEEP_TIMEOUT);
+    JsonDocument doc;
+    doc["type"] = "timeout";
+    publishSessionEvent(doc);
+    stopGameHardware();
+    endSession();
+    return;
+  }
+  // The target's module stopped answering (unplugged, crashed): skip to a hole that can be played.
+  if (stepIdx < route.size() && !holePlayable(route[stepIdx].hole)) {
+    Serial.printf("[GAME] Module for step %d stopped responding - skipping.\n", (int)stepIdx + 1);
+    stepIdx++;
+    showStep();
+  }
+}
+
+// ================= DISPLAY (HUB75 LED matrix) =================
+// 64x64 panel, 6x8 px text: 10 characters a line. showUpdate() picks one screen from what the board is doing:
+// starting up, Bluetooth setup, joining Wi-Fi, reaching the server, its link to an owner, then the game.
+// A screen's fixed text is drawn once when it comes up (redrawing it every refresh flickers); only what changes
+// (the clock, countdowns, the dots) is redrawn on each refresh. Anything that changes the fixed text is part of
+// the screen's key, so the screen is drawn again when it changes.
+
+#define CHAR_W 6
+const int LINE_Y[5] = {19, 28, 38, 47, 56};             // text lines under the logo
+const int FULL_Y[7] = {1, 10, 19, 28, 37, 46, 55};      // text lines on screens without the logo
+
+void drawText(int x, int y, String text, uint16_t color) {
+  dma_display->fillRect(x, y, text.length() * CHAR_W, 8, myBLACK);
+  dma_display->setCursor(x, y);
+  dma_display->setTextColor(color);
+  dma_display->print(text);
+}
+
+// One line centred across the panel (cut to 10 characters); the rest of the row is cleared.
+void drawCentered(int y, String text, uint16_t color) {
+  if (text.length() > 10) text = text.substring(0, 10);
+  dma_display->fillRect(0, y, 64, 8, myBLACK);
+  dma_display->setCursor((64 - (int)text.length() * CHAR_W) / 2, y);
+  dma_display->setTextColor(color);
+  dma_display->print(text);
+}
+
+void drawLine(int row, const String &text, uint16_t color) { drawCentered(LINE_Y[row], text, color); }
+void drawFull(int row, const String &text, uint16_t color) { drawCentered(FULL_Y[row], text, color); }
+
+void drawLogo() {
+  drawText(9,  1, "DUONAMIC", myGREEN);
+  drawText(11, 9, "NextPeg",  myGREEN);
+}
+
+// Top-right corner: green while the board reaches the server, red while it doesn't. A game carries on offline
+// and its result is sent once the connection is back.
+void drawLinkDot() {
+  dma_display->fillRect(61, 0, 3, 3, mqtt.connected() ? myGREEN : myRED);
+}
+
+// "", ".", "..", "..." in turn: something is in progress.
+String dots() { return String("...").substring(0, (millis() / 400) % 4); }
+
+// A countdown as m:ss.
+String mmss(unsigned long ms) {
+  unsigned long sec = (ms + 999) / 1000;
+  char buf[12];
+  snprintf(buf, sizeof buf, "%lu:%02lu", sec / 60, sec % 60);
+  return String(buf);
+}
+
+// Time left until `deadline` (millis), 0 once it's passed.
+unsigned long msUntil(unsigned long since, unsigned long span) {
+  unsigned long gone = millis() - since;
+  return gone >= span ? 0 : span - gone;
+}
+
+int activeHoleCount() {
+  int n = 0;
+  for (int i : registeredOrder())
+    if (slaves[i].active) n += parseLayout(slaves[i].layout).size();
+  return n;
+}
+
+// Draws curCourse centred in a 2-line area starting at yStart. A name of up to 10 characters takes one line;
+// a longer one is split at the space nearest the middle (or cut, if it has none) and each line is centred.
+void drawCenteredCourse(int yStart, uint16_t color) {
+  const int maxChars = 10;
+  const int lineH    = 10;          // 8px glyph + 2px gap
+
+  dma_display->fillRect(0, yStart, 64, 18, myBLACK);
+  dma_display->setTextColor(color);
+
+  if ((int)curCourse.length() <= maxChars) {
+    int w = curCourse.length() * CHAR_W;
+    dma_display->setCursor((64 - w) / 2, yStart + 4); // +4 centres it vertically in the 18px area
+    dma_display->print(curCourse);
+    return;
+  }
+
+  int len      = curCourse.length();
+  int mid      = len / 2;
+  int splitIdx = -1;
+  for (int i = 0; i <= mid; i++) {
+    if (mid - i >= 0 && curCourse.charAt(mid - i) == ' ') { splitIdx = mid - i; break; }
+    if (mid + i < len && curCourse.charAt(mid + i) == ' ') { splitIdx = mid + i; break; }
+  }
+
+  String line1, line2;
+  if (splitIdx >= 0) {
+    line1 = curCourse.substring(0, splitIdx);
+    line2 = curCourse.substring(splitIdx + 1);
+  } else {
+    line1 = curCourse.substring(0, maxChars);
+    line2 = curCourse.substring(maxChars);
+  }
+  if ((int)line1.length() > maxChars) line1 = line1.substring(0, maxChars);
+  if ((int)line2.length() > maxChars) line2 = line2.substring(0, maxChars);
+
+  dma_display->setCursor((64 - (int)line1.length() * CHAR_W) / 2, yStart);
+  dma_display->print(line1);
+  dma_display->setCursor((64 - (int)line2.length() * CHAR_W) / 2, yStart + lineH);
+  dma_display->print(line2);
+}
+
+// "TIME:1.20s"; the label shortens to its first letter ("T:59.99s") when the value needs the room.
+void drawStatRow(int y, const char *label, const String &value, uint16_t valueColor) {
+  String lab = label;
+  if (1 + (int)(lab.length() + 1 + value.length()) * CHAR_W > 64) lab = lab.substring(0, 1);
+  dma_display->fillRect(0, y, 64, 8, myBLACK);
+  int x = 1;
+  drawText(x, y, lab, myRED);
+  x += lab.length() * CHAR_W;
+  drawText(x, y, ":", myGREEN);
+  x += CHAR_W;
+  drawText(x, y, value, valueColor);
+}
+
+// ---------- Starting up ----------
+
+void bootScreen(bool fresh) {
+  if (fresh) {
+    drawLogo();
+    drawLine(1, "Starting", myCYAN);
+  }
+  drawLine(2, dots(), myCYAN);
+}
+
+// ---------- Bluetooth setup: no Wi-Fi saved, or the saved Wi-Fi didn't connect ----------
+
+void setupScreen(bool fresh) {
+  if (fresh) {
+    drawLogo();
+    switch (setupStage) {
+      case SS_WAITING:
+        if (setupAfterWifiFail) {
+          drawLine(0, "No WiFi", myRED);
+          drawLine(1, "BLE Setup", myORANGE);
+          drawLine(2, bleName, myYELLOW);
+          drawLine(3, "Retry In", myWHITE);
+        } else {
+          drawLine(0, "Setup Mode", myORANGE);
+          drawLine(1, "Bluetooth", myCYAN);
+          drawLine(2, bleName, myYELLOW);
+          drawLine(3, "Open Owner", myWHITE);
+          drawLine(4, "App", myWHITE);
+        }
+        break;
+      case SS_APP:
+        drawLine(0, "App Linked", myGREEN);
+        drawLine(2, bleName, myYELLOW);
+        drawLine(3, "Signing In", myCYAN);
+        break;
+      case SS_AUTH_FAIL:
+        drawLine(0, "App Linked", myGREEN);
+        drawLine(2, "Wrong", myRED);
+        drawLine(3, "Password", myRED);
+        break;
+      case SS_AUTHED:
+        drawLine(0, "App Linked", myGREEN);
+        drawLine(2, bleName, myYELLOW);
+        drawLine(3, "Pick WiFi", myCYAN);
+        drawLine(4, "In The App", myCYAN);
+        break;
+      case SS_SCANNING:
+        drawLine(0, "App Linked", myGREEN);
+        drawLine(2, "Scanning", myCYAN);
+        drawLine(3, "WiFi...", myCYAN);
+        break;
+      case SS_SAVED:
+        drawLine(0, "Saved!", myGREEN);
+        drawLine(2, "Restarting", myCYAN);
+        break;
+    }
+  }
+  if (setupStage == SS_WAITING && setupAfterWifiFail) drawLine(4, mmss(msUntil(setupEnteredAt, SETUP_RETRY_MS)), myCYAN);
+  else if (setupStage == SS_APP) drawLine(4, dots(), myCYAN);
+  else if (setupStage == SS_SAVED) drawLine(3, dots(), myCYAN);
+}
+
+// ---------- Joining Wi-Fi (at start-up) ----------
+
+void wifiScreen(bool fresh) {
+  if (fresh) {
+    drawLogo();
+    drawLine(0, "Connecting", myCYAN);
+    drawLine(1, "To WiFi", myCYAN);
+    drawLine(2, wifiSsid, myYELLOW);
+  }
+  drawLine(3, dots(), myCYAN);
+  // After WIFI_TIMEOUT_MS it goes back to Bluetooth setup: say when.
+  drawLine(4, "BLE In " + String((msUntil(wifiStartedAt, WIFI_TIMEOUT_MS) + 999) / 1000) + "s", myWHITE);
+}
+
+// ---------- Connection and owner link (game loop running) ----------
+
+void wifiLostScreen(bool fresh) {
+  if (fresh) {
+    drawLogo();
+    drawLine(0, "WiFi Lost", myRED);
+    drawLine(1, wifiSsid, myYELLOW);
+    drawLine(3, "Retrying", myCYAN);
+  }
+  drawLine(4, dots(), myCYAN);
+}
+
+void serverScreen(bool fresh) {
+  if (fresh) {
+    drawLogo();
+    drawLine(0, "WiFi OK", myGREEN);
+    drawLine(1, "Server", myORANGE);
+    drawLine(2, "Offline", myORANGE);
+  }
+  unsigned long wait = lastMqttAttempt ? msUntil(lastMqttAttempt, mqttRetryMs) : 0;
+  drawLine(4, wait > 0 ? "Retry " + String((wait + 999) / 1000) + "s" : "Connecting", myCYAN);
+}
+
+// Wi-Fi saved without an owner (set up without signing in), so it can't register.
+void noOwnerScreen(bool fresh) {
+  if (!fresh) return;
+  drawFull(0, "No Owner", myRED);
+  drawFull(2, "Not Set Up", myORANGE);
+  drawFull(3, "With Owner", myORANGE);
+  drawFull(4, "App", myORANGE);
+  drawFull(5, "Hold BOOT", myCYAN);
+  drawFull(6, "5s: Setup", myCYAN);
+}
+
+// The backend turned the registration away (reg_rejected).
+void rejectedScreen(bool fresh) {
+  if (!fresh) return;
+  drawFull(0, "Not Linked", myRED);
+  if (regRejectReason == "owned_by_other") {
+    drawFull(2, "Owned By", myORANGE);
+    drawFull(3, "Another", myORANGE);
+    drawFull(4, "Account", myORANGE);
+    drawFull(5, "Owner Must", myCYAN);
+    drawFull(6, "Remove It", myCYAN);
+  } else {
+    drawFull(2, "Owner", myORANGE);
+    drawFull(3, "Account", myORANGE);
+    drawFull(4, "Not Found", myORANGE);
+    drawFull(5, "Hold BOOT", myCYAN);
+    drawFull(6, "5s: Setup", myCYAN);
+  }
+}
+
+void linkingScreen(bool fresh) {
+  if (fresh) {
+    drawLogo();
+    drawLine(0, "Online", myGREEN);
+    drawLine(2, "Linking To", myCYAN);
+    drawLine(3, "Owner", myCYAN);
+  }
+  drawLine(4, dots(), myCYAN);
+}
+
+void connectedScreen(bool fresh) {
+  if (!fresh) return;
+  drawLogo();
+  drawLine(1, "Connected", myGREEN);
+  drawLine(3, "WiFi  OK", myCYAN);
+  drawLine(4, "Server OK", myCYAN);
+}
+
+// BOOT held: counting down to forgetting the Wi-Fi and owner.
+void resetHoldScreen(bool fresh) {
+  if (fresh) {
+    drawFull(0, "Reset WiFi", myYELLOW);
+    drawFull(1, "And Owner", myYELLOW);
+    drawFull(5, "Let Go To", myWHITE);
+    drawFull(6, "Cancel", myWHITE);
+  }
+  unsigned long left = msUntil(resetHoldSince(), FACTORY_RESET_HOLD_MS);
+  drawFull(3, "In " + String((left + 999) / 1000) + "s", myRED);
+}
+
+// SW7 held: counting down to power saving on (or off).
+void powerHoldScreen(bool fresh, bool waking) {
+  if (fresh) {
+    drawFull(0, waking ? "Wake Up" : "Power Save", myYELLOW);
+    drawFull(5, "Let Go To", myWHITE);
+    drawFull(6, "Cancel", myWHITE);
+  }
+  unsigned long left = msUntil(panelBtns[BTN_POWER].downAt, POWER_HOLD_MS);
+  drawFull(3, "In " + String((left + 999) / 1000) + "s", myCYAN);
+}
+
+// SW8 held: counting down to clearing the game and restarting.
+void restartHoldScreen(bool fresh) {
+  if (fresh) {
+    drawFull(0, "Restart", myYELLOW);
+    drawFull(1, "Board", myYELLOW);
+    drawFull(5, "Let Go To", myWHITE);
+    drawFull(6, "Cancel", myWHITE);
+  }
+  unsigned long left = msUntil(panelBtns[BTN_RESET].downAt, RESTART_HOLD_MS);
+  drawFull(3, "In " + String((left + 999) / 1000) + "s", myRED);
+}
+
+// SW8 held past 3 s: let go to restart, or keep holding to forget the owner and Wi-Fi.
+void ownerResetHoldScreen(bool fresh) {
+  if (fresh) {
+    drawFull(0, "Let Go:", myWHITE);
+    drawFull(1, "Restart", myCYAN);
+    drawFull(3, "Hold: Reset", myWHITE);
+    drawFull(4, "Owner+WiFi", myORANGE);
+  }
+  unsigned long left = msUntil(panelBtns[BTN_RESET].downAt, OWNER_RESET_HOLD_MS);
+  drawFull(6, "In " + String((left + 999) / 1000) + "s", myRED);
+}
+
+// Drawn straight away by restartBoard() (SW8 held 3 s).
+void showRestartScreen() {
+  if (!dma_display) return;
+  setDisplayBrightness(DISPLAY_BRIGHTNESS);
+  dma_display->clearScreen();
+  drawFull(3, "Restarting", myCYAN);
+  lastDisplayMode = "";
+}
+
+// Drawn straight away by factoryReset(), just before the restart.
+void showResetScreen(bool everything) {
+  if (!dma_display) return;
+  dma_display->clearScreen();
+  if (everything) {
+    drawFull(1, "Removed By", myORANGE);
+    drawFull(2, "Owner", myORANGE);
+  } else {
+    drawFull(1, "Reset", myORANGE);
+  }
+  drawFull(4, "Restarting", myCYAN);
+  drawFull(5, "In Setup", myCYAN);
+  lastDisplayMode = "";
+}
+
+// ---------- Owner tasks ----------
+
+void otaMode(bool fresh) {
+  if (fresh) {
+    drawLogo();
+    drawText(8,  22, "Updating", myYELLOW);
+    drawText(12, 31, otaUpdatingSelf() ? "Board" : "Module", myYELLOW);
+    drawText(2,  55, "Keep power", myRED);
+  }
+  drawCentered(44, String(otaPercent()) + "%", myCYAN);
+}
+
+void selfTestScreen(bool fresh) {
+  if (fresh) {
+    drawLogo();
+    drawLine(0, "Self Test", myYELLOW);
+    drawLine(1, "Checking", myCYAN);
+    drawLine(2, "Modules", myCYAN);
+  }
+  drawLine(3, dots(), myCYAN);
+}
+
+void pairingScreen(bool fresh, int found) {
+  if (fresh) {
+    drawLogo();
+    drawLine(0, "Pairing", myYELLOW);
+    drawLine(1, "Hold BOOT", myCYAN);
+    drawLine(2, "On Module", myCYAN);
+    if (found == 1) drawLine(4, "1 Found", myGREEN);
+    else if (found > 1) drawLine(4, String(found) + " Found", myORANGE);   // the owner must pick one
+  }
+  if (found == 0) drawLine(4, dots(), myWHITE);
+}
+
+// ---------- Ready for players ----------
+
+void noModulesScreen(bool fresh) {
+  if (!fresh) return;
+  drawLogo();
+  drawLine(0, "No Modules", myORANGE);
+  drawLine(2, "Pair Them", myCYAN);
+  drawLine(3, "In Owner", myCYAN);
+  drawLine(4, "App", myCYAN);
+}
+
+void noHolesScreen(bool fresh) {
+  if (!fresh) return;
+  drawLogo();
+  drawLine(0, "No Holes", myORANGE);
+  drawLine(2, "Map Holes", myCYAN);
+  drawLine(3, "In Owner", myCYAN);
+  drawLine(4, "App", myCYAN);
+}
+
+// SCREEN: manual mode, no game running (the app can't load routes onto it)
+void soloMode(bool fresh) {
+  if (!fresh) return;
+  drawLogo();
+  drawText(6,  18, "Solo Mode",  myORANGE);
+  drawText(1,  28, "Select",     myCYAN);
+  drawText(40, 28, "Your",       myCYAN);
+  drawText(2,  36, "Difficulty", myCYAN);
+  drawText(1,  46, "Or",         myRED);
+  drawText(14, 46, "Switch",     myYELLOW);
+  drawText(52, 46, "to",         myYELLOW);
+  drawText(1,  56, "Paired",     myYELLOW);
+  drawText(40, 56, "Mode",       myYELLOW);
+}
+
+// SCREEN: the default screen: online, set up, and waiting for a player to scan the board and load a route
+void pairedMode(bool fresh) {
+  if (!fresh) return;
+  drawLogo();
+  drawText(1,  18, "Paired",     myORANGE);
+  drawText(40, 18, "Mode",       myORANGE);
+  drawText(8,  28, "Scan and",   myCYAN);
+  drawText(2,  36, "Load Route", myCYAN);
+  drawText(1,  46, "Or",         myRED);
+  drawText(14, 46, "Switch",     myYELLOW);
+  drawText(52, 46, "to",         myYELLOW);
+  drawText(6,  56, "Solo Mode",  myYELLOW);
+}
+
+// SCREEN: a player scanned the board, no route loaded yet
+void sessionScreen(bool fresh) {
+  if (!fresh) return;
+  drawLogo();
+  drawLine(0, "Player", myGREEN);
+  drawLine(1, "Connected", myGREEN);
+  drawLine(3, "Pick Route", myCYAN);
+  drawLine(4, "In The App", myCYAN);
+}
+
+// SCREEN: a route is loaded, waiting for the player to start
+void routeSelectedMode(bool fresh) {
+  if (fresh) drawLogo();
+  if (curCourse != lastCourse) {
+    drawCenteredCourse(19, myORANGE);
+    lastCourse = curCourse;
+  }
+  if (fresh) {
+    drawCentered(40, "Tap Start", myCYAN);
+    drawCentered(50, "In The App", myCYAN);
+  }
+}
+
+// ---------- The game ----------
+
+// SCREEN: started, measuring every sensor's empty reading before the first hole lights
+void readyMode(bool fresh) {
+  if (fresh) drawLogo();
+  if (curCourse != lastCourse) {
+    drawCenteredCourse(17, myYELLOW);
+    lastCourse = curCourse;
+  }
+  // Measuring the sensors: "Get Ready / Hands Off". Then the countdown, in step with the start tone: 3, 2, 1, GO!
+  static int shown = -2;
+  if (fresh) shown = -2;
+  long left = goAt ? (long)(goAt - millis()) : 0;
+  int n = !goAt ? -1 : left > 0 ? (int)((left + COUNTDOWN_STEP_MS - 1) / COUNTDOWN_STEP_MS) : 0;
+  if (n == shown) return;
+  shown = n;
+  if (n < 0) {
+    drawCentered(39, "Get Ready", myCYAN);
+    drawCentered(50, "Hands Off", myRED);
+  } else {
+    drawCentered(39, "Hands Off", myRED);
+    drawCentered(50, n > 0 ? String(n) : String("GO!"), n > 0 ? myYELLOW : myGREEN);
+  }
+}
+
+// SCREEN: the game (or, in manual mode, its final result): course, time to hundredths, score
+void playMode(bool fresh, bool paused) {
+  if (fresh && !paused) drawLogo();
+  if (paused) {
+    // Blinks where the logo was; drawn only when it turns on or off.
+    static int blinkShown = -1;
+    int blink = (millis() / 500) % 2;
+    if (fresh) blinkShown = -1;
+    if (blink != blinkShown) {
+      dma_display->fillRect(0, 0, 64, 17, myBLACK);
+      if (blink == 0) drawCentered(5, "PAUSED", myYELLOW);
+      blinkShown = blink;
+    }
+  }
+  if (curCourse != lastCourse) {
+    drawCenteredCourse(17, myYELLOW);
+    lastCourse = curCourse;
+  }
+  drawStatRow(38, "TIME", formatGameTime(TimeMs), paused ? myYELLOW : myORANGE);
+  drawStatRow(50, "SCORE", String(Score), myORANGE);
+}
+
+// SCREEN: shown for a few seconds after a game ends (online mode)
+void gameEndMode(bool fresh, bool uploaded) {
+  if (!fresh) return;
+  drawFull(0, "Thanks For", myYELLOW);
+  drawFull(1, "Playing!", myYELLOW);
+  if (uploaded) {
+    drawText(12, 24, "Results",  myCYAN);
+    drawText(8,  34, "Uploaded", myCYAN);
+    drawText(14, 44, "To Your",  myCYAN);
+    drawText(12, 54, "Profile",  myCYAN);
+  } else {
+    drawFull(3, "Offline:", myORANGE);
+    drawFull(4, "Result Is", myCYAN);
+    drawFull(5, "Saved And", myCYAN);
+    drawFull(6, "Sent Later", myCYAN);
+  }
+}
+
+// MASTER DISPLAY UPDATER: picks the screen for the board's state, most important first. The screen is cleared
+// only when it changes (by key), so nothing flickers.
+//
+// Post-game behaviour:
+//   App mode (boardMode "online") -> "gameEnd"       : "Results Uploaded" for 5s, then auto-dismisses
+//   Manual mode                   -> "offlineResult" : frozen Time & Score until a new preset is picked
+void showUpdate() {
+  if (!dma_display) return;
+  dma_display->setTextSize(1);
+
+  if (isGameEnd && boardMode == "online" && millis() - gameEndTime > DISPLAY_GAMEEND_MS) isGameEnd = false;
+
+  unsigned long resetSince = resetHoldSince();
+  bool resetHeld = resetSince && millis() - resetSince >= DISPLAY_RESET_HINT_MS;
+  bool powerHeld = bootPhase == BP_RUNNING && panelHeldFor(BTN_POWER) >= POWER_HINT_MS;
+  bool restartHeld = panelHeldFor(BTN_RESET) >= RESTART_HINT_MS;
+  int found = 0;
+
+  String mode;
+  if (bootPhase == BP_BOOT) {
+    mode = "boot";
+  } else if (bootPhase == BP_SETUP) {
+    mode = "setup:" + String((int)setupStage) + (setupAfterWifiFail ? "f" : "");
+  } else if (resetHeld) {
+    mode = "resetHold";
+  } else if (restartHeld) {
+    mode = panelHeldFor(BTN_RESET) >= RESTART_HOLD_MS ? "ownerResetHold" : "restartHold";
+  } else if (bootPhase == BP_WIFI) {
+    mode = "wifi";
+  } else if (powerHeld) {
+    mode = powerSave ? "wakeHold" : "sleepHold";
+  } else if (powerSave) {
+    mode = "powerSave";   // blank, backlight off
+  } else if (otaActive()) {
+    mode = "ota";
+  } else if (gameLive()) {
+    if (gameState == G_PAUSED) mode = "paused";
+    else mode = gameReady ? "play" : "ready";
+  } else if (isGameEnd) {
+    if (boardMode == "online") mode = (mqtt.connected() && outbox.empty()) ? "gameEnd:up" : "gameEnd:kept";
+    else mode = "offlineResult";
+  } else if (WiFi.status() != WL_CONNECTED) {
+    mode = "wifiLost";
+  } else if (!mqtt.connected()) {
+    mode = "server";
+  } else if (userId.length() == 0) {
+    mode = "noOwner";
+  } else if (regState == REG_REJECTED) {
+    mode = "rejected:" + regRejectReason;
+  } else if (regState == REG_PENDING && millis() - regSentAt < REG_WAIT_MS) {
+    mode = "linking";
+  } else if ((long)(connectedUntil - millis()) > 0) {
+    mode = "connected";
+  } else if (selfTest.running) {
+    mode = "selfTest";
+  } else if (pairingMode) {
+    found = modulesInPairing().size();
+    mode = "pairing:" + String(found);
+  } else if (gameState == G_SESSION && curCourse == "Select Preset") {
+    mode = "session";
+  } else if (curCourse != "Select Preset") {
+    mode = "routeSelected";
+  } else if (boardMode != "online") {
+    mode = "solo";
+  } else if (registeredOrder().empty()) {
+    mode = "noModules";
+  } else if (activeHoleCount() == 0) {
+    mode = "noHoles";
+  } else {
+    mode = "paired";   // ready for players: the original default screen
+  }
+
+  setDisplayBrightness(mode == "powerSave" ? 0 : DISPLAY_BRIGHTNESS);
+  bool fresh = (mode != lastDisplayMode);
+  if (fresh) {
+    dma_display->clearScreen();
+    lastDisplayMode = mode;
+    lastCourse = "";   // the course name redraws on the new blank screen
+  }
+
+  if (mode == "boot") bootScreen(fresh);
+  else if (mode.startsWith("setup:")) setupScreen(fresh);
+  else if (mode == "resetHold") resetHoldScreen(fresh);
+  else if (mode == "restartHold") restartHoldScreen(fresh);
+  else if (mode == "ownerResetHold") ownerResetHoldScreen(fresh);
+  else if (mode == "sleepHold" || mode == "wakeHold") powerHoldScreen(fresh, mode == "wakeHold");
+  else if (mode == "powerSave") { /* nothing drawn */ }
+  else if (mode == "wifi") wifiScreen(fresh);
+  else if (mode == "ota") otaMode(fresh);
+  else if (mode == "ready") readyMode(fresh);
+  else if (mode == "play") playMode(fresh, false);
+  else if (mode == "paused") playMode(fresh, true);
+  else if (mode.startsWith("gameEnd:")) gameEndMode(fresh, mode == "gameEnd:up");
+  else if (mode == "offlineResult") playMode(fresh, false);
+  else if (mode == "wifiLost") wifiLostScreen(fresh);
+  else if (mode == "server") serverScreen(fresh);
+  else if (mode == "noOwner") noOwnerScreen(fresh);
+  else if (mode.startsWith("rejected:")) rejectedScreen(fresh);
+  else if (mode == "linking") linkingScreen(fresh);
+  else if (mode == "connected") connectedScreen(fresh);
+  else if (mode == "selfTest") selfTestScreen(fresh);
+  else if (mode.startsWith("pairing:")) pairingScreen(fresh, found);
+  else if (mode == "session") sessionScreen(fresh);
+  else if (mode == "routeSelected") routeSelectedMode(fresh);
+  else if (mode == "solo") soloMode(fresh);
+  else if (mode == "noModules") noModulesScreen(fresh);
+  else if (mode == "noHoles") noHolesScreen(fresh);
+  else pairedMode(fresh);
+
+  // Screens with the logo show the server link in the corner (the others say it in words, or are full).
+  if (mode == "play" || mode == "ready" || mode == "offlineResult" || mode == "routeSelected" ||
+      mode == "session" || mode == "solo" || mode == "noModules" || mode == "noHoles")
+    drawLinkDot();
+}
+
+// A backend command for a session this board doesn't hold (it restarted, or missed start_session):
+// the backend is the one that knows which game is live, so take it over.
+void adoptSession(JsonDocument &doc) {
+  String sid = jsonStr(doc["session_id"]);
+  if (sid.length() == 0 || sid == sessionId) return;
+  Serial.printf("[GAME] Taking over session %s\n", sid.c_str());
+  if (gameLive()) stopGameHardware();
+  endSession();
+  sessionId = sid;
+  gameState = G_SESSION;
+}
+
+// ================= TROUBLESHOOTING =================
+void startIrTroubleshoot(int i) {
+  if (i < 0) return;
+  // Every sensor, mapped or not, so the test also shows which sensor is which.
+  sendTo(i, "SYNC:" + ALL_SENSORS);
+  // The app renews a running test every 30 s: keep the starting values it already measured (a peg sitting
+  // in a hole at renewal time would otherwise become that hole's starting value).
+  if (!slaves[i].irForward) resetReadings(slaves[i]);
+  slaves[i].irForward = true;
+  slaves[i].streaming = true;
+  slaves[i].testUntil = millis() + TEST_IDLE_MS;
+  sendTo(i, "SENSOR:ON");
+}
+
+void stopTroubleshoot(int i) {
+  if (i < 0 || i >= (int)slaves.size()) return;
+  slaves[i].irForward = false;
+  slaves[i].streaming = false;
+  slaves[i].testUntil = 0;
+  sendTo(i, "SENSOR:OFF");
+  sendTo(i, "LED:-1");
+  if (slaves[i].layout.length() > 0) sendTo(i, "SYNC:" + slaves[i].layout);
+}
+
+// Self-test: every registered module streams all its sensors for a few seconds while an LED chase runs,
+// then the board reports per module what answered, which sensors read normally, which were stuck at the ends of
+// the ADC range the whole time (`covered`: shorted, a broken wire, or something jammed against it) and which
+// never read (missing sensor chip).
+void startSelfTest() {
+  if (gameLive()) { Serial.println("[TEST] Self-test refused: a game is running."); return; }
+  if (otaActive()) { Serial.println("[TEST] Self-test refused: a firmware update is running."); return; }
+  Serial.println("[TEST] Self-test started.");
+  for (int i : registeredOrder()) {
+    Slave &s = slaves[i];
+    s.irForward = false;
+    s.testUntil = 0;
+    s.ledOffAt = 0;
+    s.stGot = false;
+    s.stSeen = 0;
+    s.stClear = 0;
+    resetReadings(s);
+    s.streaming = true;
+    sendTo(i, "SYNC:" + ALL_SENSORS);
+    sendTo(i, "LED:-1");
+    sendTo(i, "SENSOR:ON");
+  }
+  selfTest.running = true;
+  selfTest.startedAt = millis();
+  selfTest.chaseStep = 0;
+  selfTest.nextChaseAt = millis() + 200;
+}
+
+void finishSelfTest() {
+  if (!selfTest.running) return;
+  selfTest.running = false;
+  JsonDocument doc;
+  doc["type"] = "self_test_result";
+  JsonArray mods = doc["modules"].to<JsonArray>();
+  for (int i : registeredOrder()) {
+    Slave &s = slaves[i];
+    s.streaming = false;
+    sendTo(i, "SENSOR:OFF");
+    sendTo(i, "LED:-1");
+    if (s.layout.length()) sendTo(i, "SYNC:" + s.layout);
+
+    JsonObject m = mods.add<JsonObject>();
+    m["hardwareId"] = s.id;
+    m["index"] = s.index;
+    m["active"] = s.active;
+    m["responding"] = s.stGot;
+    JsonArray ok = m["ok"].to<JsonArray>();
+    JsonArray covered = m["covered"].to<JsonArray>();
+    JsonArray missing = m["missing"].to<JsonArray>();
+    JsonArray mapped = m["mapped"].to<JsonArray>();
+    for (int k = 0; k < MAX_SENSORS; k++) {
+      uint16_t bit = 1 << k;
+      if (!(s.stSeen & bit)) missing.add(k);
+      else if (s.stClear & bit) ok.add(k);
+      else covered.add(k);
+    }
+    for (int k : parseLayout(s.layout)) mapped.add(k);
+  }
+  publishJson(tEvents, doc, false);
+  Serial.println("[TEST] Self-test finished.");
+}
+
+void processSelfTest() {
+  if (!selfTest.running) return;
+  unsigned long now = millis();
+  if (selfTest.chaseStep < MAX_SENSORS && (long)(now - selfTest.nextChaseAt) >= 0) {
+    for (int i : registeredOrder()) sendRaw(slaves[i].mac, "LED:" + String(selfTest.chaseStep));
+    selfTest.chaseStep++;
+    selfTest.nextChaseAt = now + SELF_TEST_CHASE_MS;
+  }
+  if (now - selfTest.startedAt >= SELF_TEST_MS) finishSelfTest();
+}
+
+// ================= FIRMWARE UPDATES (OTA) =================
+// The owner app starts an update; the backend sends `ota_update` with the download URL (the backend itself),
+// the size and the SHA-256 of the file. Everything runs a little each loop(), so MQTT, ESP-NOW and the display
+// keep going while it does.
+//  - This board ("master"): download -> flash, checking the SHA-256 -> restart into the new firmware.
+//  - A module ("module"): the file is streamed to it over ESP-NOW in OTA_CHUNK pieces, each acknowledged
+//    (resent if not); the module checks the SHA-256 itself before installing (see slave firmware).
+// Progress goes to the owner app as `ota_progress`. No games while an update runs.
+#define OTA_CHUNK 240                 // ESP-NOW carries 250 bytes: 5 for the frame header
+#define OTA_FRAME 0xA5
+#define OTA_ACK_TIMEOUT_MS 400
+#define OTA_MAX_RETRIES 12
+#define OTA_STALL_MS 20000            // download hasn't delivered a byte for this long
+#define OTA_REPLY_MS 5000             // module hasn't answered OTA:BEGIN / OTA:END
+#define OTA_REPORT_MS 1000
+
+enum OtaPhase { OTA_IDLE, OTA_SELF, OTA_MOD_BEGIN, OTA_MOD_SEND, OTA_MOD_END };
+
+struct OtaJob {
+  OtaPhase phase = OTA_IDLE;
+  int slave = -1;                     // module being updated, -1 = this board
+  String hardwareId, version, shaHex;
+  size_t size = 0, done = 0;          // this board: bytes flashed; module: bytes the module acknowledged
+  HTTPClient http;
+  WiFiClient plain;
+  WiFiClientSecure secure;
+  WiFiClient *stream = nullptr;
+  mbedtls_sha256_context sha;
+  uint8_t frame[5 + OTA_CHUNK];
+  int chunkLen = 0;                   // module: bytes in `frame` (sent, or still being filled)
+  uint32_t seq = 0;
+  bool awaitingAck = false;
+  int retries = 0;
+  unsigned long sentAt = 0, lastData = 0, phaseAt = 0, lastReport = 0;
+  int lastPct = -1;
+} ota;
+
+bool otaActive() { return ota.phase != OTA_IDLE; }
+bool otaUpdatingSelf() { return ota.phase == OTA_SELF; }
+
+int otaPercent() { return ota.size ? (int)((uint64_t)ota.done * 100 / ota.size) : 0; }
+
+void publishOtaProgress(const char *state, const char *error = nullptr) {
+  JsonDocument doc;
+  doc["type"] = "ota_progress";
+  doc["target"] = ota.slave >= 0 ? "module" : "master";
+  if (ota.slave >= 0) doc["hardwareId"] = ota.hardwareId;
+  doc["version"] = ota.version;
+  doc["state"] = state;
+  doc["percent"] = otaPercent();
+  if (error) doc["error"] = error;
+  publishJson(tEvents, doc, false);
+  ota.lastReport = millis();
+  ota.lastPct = otaPercent();
+}
+
+// Every 5% or every second, whichever comes later.
+void reportOtaProgress(const char *state) {
+  int pct = otaPercent();
+  if (pct != ota.lastPct && (pct - ota.lastPct >= 5 || millis() - ota.lastReport >= OTA_REPORT_MS)) publishOtaProgress(state);
+}
+
+void otaFinish() {
+  ota.http.end();
+  ota.stream = nullptr;
+  ota.phase = OTA_IDLE;
+  ota.slave = -1;
+}
+
+void otaFail(const char *error) {
+  Serial.printf("[OTA] Failed: %s\n", error);
+  if (ota.phase == OTA_SELF) {
+    Update.abort();
+    mbedtls_sha256_free(&ota.sha);
+  } else if (ota.slave >= 0 && ota.slave < (int)slaves.size()) {
+    sendRaw(slaves[ota.slave].mac, "OTA:ABORT");
+  }
+  publishOtaProgress("failed", error);
+  otaFinish();
+}
+
+// A failure before an update has started: reported for that target, nothing to clean up.
+void otaRefuse(JsonDocument &doc, const char *error) {
+  JsonDocument out;
+  out["type"] = "ota_progress";
+  out["target"] = doc["target"] == "module" ? "module" : "master";
+  if (doc["target"] == "module") out["hardwareId"] = jsonStr(doc["hardwareId"]);
+  out["version"] = jsonStr(doc["version"]);
+  out["state"] = "failed";
+  out["percent"] = 0;
+  out["error"] = error;
+  publishJson(tEvents, out, false);
+  Serial.printf("[OTA] Refused: %s\n", error);
+}
+
+// The download. https works too: the file is checked against the SHA-256 from the command either way.
+bool otaOpen(const String &url) {
+  ota.http.setTimeout(10000);
+  bool ok;
+  if (url.startsWith("https://")) {
+    ota.secure.setInsecure();
+    ok = ota.http.begin(ota.secure, url);
+  } else {
+    ok = ota.http.begin(ota.plain, url);
+  }
+  if (!ok) return false;
+  int code = ota.http.GET();
+  if (code != 200 || ota.http.getSize() != (int)ota.size) {
+    Serial.printf("[OTA] Download: HTTP %d, %d bytes (expected %u)\n", code, ota.http.getSize(), (unsigned)ota.size);
+    ota.http.end();
+    return false;
+  }
+  ota.stream = ota.http.getStreamPtr();
+  ota.lastData = millis();
+  return true;
+}
+
+// `ota_update`: { target: "master" | "module", hardwareId?, version, url, size, sha256 }
+void otaStart(JsonDocument &doc) {
+  if (otaActive()) { otaRefuse(doc, "busy"); return; }
+  if (gameLive() || selfTest.running) { otaRefuse(doc, "busy"); return; }
+  String url = jsonStr(doc["url"]);
+  String sha = jsonStr(doc["sha256"]);
+  long size = doc["size"] | 0;
+  if (url.length() == 0 || sha.length() != 64 || size <= 0) { otaRefuse(doc, "bad_command"); return; }
+
+  bool module = doc["target"] == "module";
+  int i = -1;
+  if (module) {
+    i = findById(jsonStr(doc["hardwareId"]));
+    if (i < 0 || !moduleAlive(i)) { otaRefuse(doc, "module_offline"); return; }
+  }
+
+  ota.slave = i;
+  ota.hardwareId = module ? slaves[i].id : "";
+  ota.version = jsonStr(doc["version"]);
+  ota.shaHex = sha;
+  ota.size = size;
+  ota.done = 0;
+  ota.lastPct = -1;
+  ota.retries = 0;
+  ota.phase = module ? OTA_MOD_BEGIN : OTA_SELF;   // set before reporting, so a failure below is reported right
+
+  if (!otaOpen(url)) { otaFail("download"); return; }
+  Serial.printf("[OTA] Updating %s to %s (%ld bytes)\n", module ? slaves[i].id.c_str() : "this board", ota.version.c_str(), size);
+
+  if (!module) {
+    if (!Update.begin(size)) {
+      Serial.printf("[OTA] Update.begin: %s\n", Update.errorString());
+      ota.phase = OTA_IDLE;   // nothing begun to abort
+      publishOtaProgress("failed", "space");
+      otaFinish();
+      return;
+    }
+    mbedtls_sha256_init(&ota.sha);
+    mbedtls_sha256_starts(&ota.sha, 0);
+    publishOtaProgress("downloading");
+    return;
+  }
+
+  slaves[i].streaming = false;
+  sendRaw(slaves[i].mac, "OTA:BEGIN:" + String(size) + ":" + sha + ":" + ota.version);
+  ota.phaseAt = millis();
+  publishOtaProgress("sending");
+}
+
+void otaSendFrame() {
+  ota.frame[0] = OTA_FRAME;
+  ota.frame[1] = ota.seq & 0xFF;
+  ota.frame[2] = (ota.seq >> 8) & 0xFF;
+  ota.frame[3] = (ota.seq >> 16) & 0xFF;
+  ota.frame[4] = (ota.seq >> 24) & 0xFF;
+  esp_now_send(slaves[ota.slave].mac, ota.frame, 5 + ota.chunkLen);
+  ota.sentAt = millis();
+}
+
+// Bytes waiting in the download, at most `want`, read without blocking.
+size_t otaRead(uint8_t *buf, size_t want) {
+  size_t avail = ota.stream ? ota.stream->available() : 0;
+  if (avail == 0) return 0;
+  size_t n = ota.stream->readBytes(buf, min(avail, want));
+  if (n) ota.lastData = millis();
+  return n;
+}
+
+bool otaStalled() {
+  return millis() - ota.lastData > OTA_STALL_MS;
+}
+
+void processOta() {
+  if (!otaActive()) return;
+  unsigned long now = millis();
+
+  if (ota.phase == OTA_SELF) {
+    uint8_t buf[1024];
+    size_t n = otaRead(buf, min(sizeof(buf), ota.size - ota.done));
+    if (n) {
+      if (Update.write(buf, n) != n) { Serial.printf("[OTA] %s\n", Update.errorString()); otaFail("write"); return; }
+      mbedtls_sha256_update(&ota.sha, buf, n);
+      ota.done += n;
+      reportOtaProgress("downloading");
+    } else if (otaStalled()) {
+      otaFail("download_stalled");
+      return;
+    }
+    if (ota.done < ota.size) return;
+
+    uint8_t got[32];
+    mbedtls_sha256_finish(&ota.sha, got);
+    mbedtls_sha256_free(&ota.sha);
+    char hex[65];
+    for (int k = 0; k < 32; k++) sprintf(hex + k * 2, "%02x", got[k]);
+    if (!ota.shaHex.equalsIgnoreCase(hex)) { Update.abort(); ota.phase = OTA_IDLE; publishOtaProgress("failed", "checksum"); otaFinish(); return; }
+    if (!Update.end(true)) { Serial.printf("[OTA] %s\n", Update.errorString()); ota.phase = OTA_IDLE; publishOtaProgress("failed", "install"); otaFinish(); return; }
+    publishOtaProgress("done");
+    // Checked after the restart (reportOtaOutcome): the owner app is told whether the new version really runs.
+    prefs.putString("otaWant", ota.version);
+    Serial.println("[OTA] Installed - restarting into the new firmware.");
+    unsigned long until = millis() + 1000;   // let the "done" message go out
+    while (millis() < until) { mqtt.loop(); delay(10); }
+    ESP.restart();
+    return;
+  }
+
+  if (ota.slave < 0 || ota.slave >= (int)slaves.size()) { otaFail("module_gone"); return; }
+
+  if (ota.phase == OTA_MOD_BEGIN || ota.phase == OTA_MOD_END) {
+    if (now - ota.phaseAt < OTA_REPLY_MS) return;
+    if (++ota.retries > 3) { otaFail("module_no_answer"); return; }
+    if (ota.phase == OTA_MOD_BEGIN) sendRaw(slaves[ota.slave].mac, "OTA:BEGIN:" + String(ota.size) + ":" + ota.shaHex + ":" + ota.version);
+    else sendRaw(slaves[ota.slave].mac, "OTA:END");
+    ota.phaseAt = now;
+    return;
+  }
+
+  // OTA_MOD_SEND: one chunk in flight at a time.
+  if (ota.awaitingAck) {
+    if (now - ota.sentAt < OTA_ACK_TIMEOUT_MS) return;
+    if (++ota.retries > OTA_MAX_RETRIES) { otaFail("module_no_ack"); return; }
+    otaSendFrame();
+    return;
+  }
+  size_t left = ota.size - ota.done - ota.chunkLen;
+  size_t want = min((size_t)(OTA_CHUNK - ota.chunkLen), left);
+  if (want) ota.chunkLen += otaRead(ota.frame + 5 + ota.chunkLen, want);
+  bool full = ota.chunkLen == OTA_CHUNK || ota.done + ota.chunkLen == ota.size;
+  if (!full) {
+    if (otaStalled()) otaFail("download_stalled");
+    return;
+  }
+  ota.retries = 0;
+  ota.awaitingAck = true;
+  otaSendFrame();
+}
+
+// OTA:READY / OTA:ACK:<seq> / OTA:DONE / OTA:ERR:<why> from the module being updated.
+void otaOnModuleReply(int idx, const String &msg) {
+  if (ota.phase < OTA_MOD_BEGIN || idx != ota.slave) return;
+  if (msg == "OTA:READY" && ota.phase == OTA_MOD_BEGIN) {
+    ota.phase = OTA_MOD_SEND;
+    ota.seq = 0;
+    ota.chunkLen = 0;
+    ota.awaitingAck = false;
+    ota.lastData = millis();
+  } else if (msg.startsWith("OTA:ACK:") && ota.phase == OTA_MOD_SEND && ota.awaitingAck) {
+    if (msg.substring(8).toInt() != (long)ota.seq) return;   // an ack for an earlier resend
+    ota.done += ota.chunkLen;
+    ota.seq++;
+    ota.chunkLen = 0;
+    ota.awaitingAck = false;
+    reportOtaProgress("sending");
+    if (ota.done == ota.size) {
+      ota.phase = OTA_MOD_END;
+      ota.retries = 0;
+      ota.phaseAt = millis();
+      sendRaw(slaves[ota.slave].mac, "OTA:END");
+      publishOtaProgress("installing");
+    }
+  } else if (msg == "OTA:DONE" && ota.phase == OTA_MOD_END) {
+    Serial.printf("[OTA] %s installed %s - it restarts and reconnects.\n", slaves[idx].id.c_str(), ota.version.c_str());
+    publishOtaProgress("done");
+    otaFinish();
+  } else if (msg.startsWith("OTA:ERR:")) {
+    // The module already stopped and kept its old firmware: report it, nothing to abort.
+    String why = "module_" + msg.substring(8);
+    Serial.printf("[OTA] %s refused: %s\n", slaves[idx].id.c_str(), why.c_str());
+    publishOtaProgress("failed", why.c_str());
+    otaFinish();
+  }
+}
+
+// After restarting into an update: is the version that was installed the one running? Checked once, on the first
+// connection. Success needs no message (the board's new version reaches the app with board_state); a failure is
+// sent as `ota_progress` "failed", so it never looks like nothing happened:
+//  - rolled_back: the new firmware didn't start (it crashed or was rejected), so the board went back to the old one;
+//  - old_version: it did start, but reports another version (built without bumping FW_VERSION).
+void publishOtaOutcome(const char *target, const String &hardwareId, const String &want, const String &running, const char *why) {
+  JsonDocument doc;
+  doc["type"] = "ota_progress";
+  doc["target"] = target;
+  if (hardwareId.length()) doc["hardwareId"] = hardwareId;
+  doc["version"] = want;
+  doc["state"] = "failed";
+  doc["percent"] = 0;
+  doc["error"] = why;
+  doc["running"] = running;
+  publishJson(tEvents, doc, false);
+}
+
+void reportOtaOutcome() {
+  String want = prefs.getString("otaWant", "");
+  if (want.length() == 0) return;
+  prefs.remove("otaWant");
+  if (want == FW_VERSION) { Serial.printf("[OTA] Now running %s.\n", FW_VERSION); return; }
+  bool rolledBack = esp_ota_get_last_invalid_partition() != nullptr;
+  Serial.printf("[OTA] Installed %s but running %s (%s).\n", want.c_str(), FW_VERSION,
+                rolledBack ? "the new firmware didn't start, so the old one is back" : "that build reports another version");
+  publishOtaOutcome("master", "", want, FW_VERSION, rolledBack ? "rolled_back" : "old_version");
+}
+
+// A module's firmware version, for the owner app.
+void publishModuleFw(int i) {
+  if (slaves[i].fw.length() == 0) return;
+  JsonDocument doc;
+  doc["type"] = "module_fw";
+  doc["hardwareId"] = slaves[i].id;
+  doc["fw"] = slaves[i].fw;
+  publishJson(tEvents, doc, false);
+}
+
+// Whether a module answers this board, for the owner app. Looser than moduleAlive (the game's check): modules
+// answer the 2 s PING, so a few missed answers in a row is what makes one offline here.
+bool moduleOnline(int i) {
+  return slaves[i].lastSeen && millis() - slaves[i].lastSeen < MODULE_STATUS_LOST_MS;
+}
+
+// Every added module and whether it answers: {"type":"module_status","modules":[{"hardwareId","online"}]}.
+void publishModuleStatus() {
+  if (!mqtt.connected()) return;
+  JsonDocument doc;
+  doc["type"] = "module_status";
+  JsonArray arr = doc["modules"].to<JsonArray>();
+  for (int i : registeredOrder()) {
+    bool online = moduleOnline(i);
+    JsonObject m = arr.add<JsonObject>();
+    m["hardwareId"] = slaves[i].id;
+    m["online"] = online;
+    slaves[i].reportedOnline = online ? 1 : 0;
+  }
+  publishJson(tEvents, doc, false);
+}
+
+// Sends module_status when a module stops or starts answering (checked once a second).
+void checkModuleStatus() {
+  if (millis() - lastModuleStatusCheck < MODULE_STATUS_CHECK_MS) return;
+  lastModuleStatusCheck = millis();
+  if (!mqtt.connected()) return;   // sent in full on reconnect
+  for (int i : registeredOrder()) {
+    if (slaves[i].reportedOnline != (moduleOnline(i) ? 1 : 0)) {
+      publishModuleStatus();
+      return;
+    }
+  }
+}
+
+// ================= BACKEND COMMANDS =================
+int resolveModule(JsonDocument &doc) {
+  int i = -1;
+  if (doc["hardwareId"].is<const char*>()) i = findById(doc["hardwareId"].as<String>());
+  if (i < 0 && doc["slaveIdx"].is<int>()) i = slaveByIdx(doc["slaveIdx"].as<int>());
+  if (i < 0) Serial.println("[CMD] Target module not found.");
+  return i;
+}
+
+// Hardware tests would disturb a game: the backend ends the game first (after asking the owner), so one
+// arriving mid-game is stale and is dropped.
+bool refuseDuringGame(const String &type) {
+  if (!gameLive()) return false;
+  Serial.printf("[CMD] '%s' ignored: a game is running.\n", type.c_str());
+  return true;
+}
+
+void handleSyncLayout(JsonDocument &doc) {
+  // pegThresholds sent with it are ignored: the hands are set as ranges in the sensor test (onSetPegThresholds).
+  // The owner's padding comes with it, so a board that was offline when it changed gets it now.
+  if (doc["pegPadding"].is<int>()) setPegPadding(doc["pegPadding"].as<int>());
+  if (!doc["layout"].is<JsonArray>()) { publishSyncResult("error"); return; }
+  // Changing which sensors are read under a running game would break it; the backend doesn't send this
+  // mid-game, and the owner's manual sync ends the game first.
+  if (gameLive()) { Serial.println("[SYNC] Busy with a game - not applied."); publishSyncResult("busy"); return; }
+  if (selfTest.running) finishSelfTest();
+
+  std::vector<String> listed;
+  for (JsonVariant m : doc["layout"].as<JsonArray>()) {
+    if (!m.is<JsonObject>()) continue;
+    String id = jsonStr(m["hardwareId"]);
+    if (id.length() == 0) id = jsonStr(m["macAddress"]);
+    if (id.length() == 0) id = jsonStr(m["id"]);
+    id.toUpperCase();
+    int i = findById(id);
+    if (i < 0) {
+      uint8_t mac[6];
+      if (!strToMac(id, mac)) continue;
+      i = addSlave(mac);
+      if (i < 0) continue;
+    }
+    slaves[i].registered = true;
+    listed.push_back(slaves[i].id);
+    if (m["index"].is<int>()) slaves[i].index = m["index"];
+    if (m["isActive"].is<bool>()) slaves[i].active = m["isActive"];
+
+    // The sensors its holes use: "holes" (the holes' own numbers), else the hole records themselves.
+    JsonArrayConst holes = m["holes"].is<JsonArray>() ? m["holes"].as<JsonArrayConst>()
+                         : m["layout"].is<JsonArray>() ? m["layout"].as<JsonArrayConst>()
+                         : m["holePositions"].as<JsonArrayConst>();
+    slaves[i].layout = holes.isNull() ? "" : layoutFromJson(holes);
+    if (slaves[i].layout.length()) sendTo(i, "SYNC:" + slaves[i].layout);
+  }
+
+  // Modules the backend no longer lists were removed in the app while the board was away.
+  for (auto &sl : slaves) {
+    if (!sl.registered || std::find(listed.begin(), listed.end(), sl.id) != listed.end()) continue;
+    Serial.printf("[SYNC] %s is no longer registered - forgetting it.\n", sl.id.c_str());
+    sl.registered = false;
+    sl.layout = "";
+    sl.streaming = false;
+    sendRaw(sl.mac, "UNPAIR");
+  }
+  saveModules();
+  publishSyncResult("success");
+}
+
+// Power saving: nothing that lights a ring or starts play. Game commands tell the player why. (start_session is
+// handled below: it's acknowledged, then cleared, so the backend ends that session at once.)
+bool powerSaveRefuses(const String &type, JsonDocument &doc) {
+  if (type == "preset" || type == "start_game" || type == "resume_game") {
+    String sid = jsonStr(doc["session_id"]);
+    publishGameError("power_save", sid.length() ? sid : sessionId);
+  } else if (type == "ota_update") {
+    otaRefuse(doc, "power_save");
+  } else if (type == "identify_module" || type == "identifyHole" || type == "turnOnHole" || type == "troubleshootLed" ||
+             type == "irTroubleshoot" || type == "troubleshootSensor" || type == "self_test" ||
+             type == "troubleshootAllModule" || type == "startPairing") {
+    // owner tests: ignored
+  } else {
+    return false;
+  }
+  Serial.printf("[POWER] '%s' refused: power saving is on.\n", type.c_str());
+  return true;
+}
+
+void handleBackendCmd(const String &type, JsonDocument &doc) {
+  if (powerSave && powerSaveRefuses(type, doc)) return;
+  if (type == "unclaimed") {
+    Serial.println("[CMD] Board removed by its owner.");
+    stopGameHardware();
+    endSession();
+    // The backend deleted this board's modules with it: let them go, so they can be paired again (to this board
+    // once it's set up again, or another) instead of looking for it forever.
+    for (auto &sl : slaves) {
+      sendRaw(sl.mac, "LED:-1");
+      sendRaw(sl.mac, "UNPAIR");
+    }
+    delay(100);   // let the sends go out
+    factoryReset(true);
+  }
+  else if (type == "ota_update") {
+    otaStart(doc);
+  }
+  else if (type == "set_peg_thresholds") {
+    onSetPegThresholds(doc);
+  }
+  else if (type == "set_peg_padding") {
+    setPegPadding(doc["padding"] | rangeHalf);
+  }
+  else if (type == "registered") {
+    // The backend has this board; later registrations are routine reconnects, not a new setup.
+    if (prefs.getBool("fresh", false)) { prefs.putBool("fresh", false); Serial.println("[MQTT] Registration confirmed."); }
+    if (prefs.getBool("wasReset", false)) { prefs.remove("wasReset"); Serial.println("[MQTT] Reset handed over: the old owner no longer has this arena."); }
+    if (regState != REG_OK) connectedUntil = millis() + DISPLAY_CONNECTED_MS;
+    regState = REG_OK;
+  }
+  else if (type == "reg_rejected") {
+    // Not linked to an owner: set up from an account that doesn't own it (or doesn't exist). Shown on the display;
+    // asked again every REG_RETRY_MS, so it links up once the other account removes it.
+    regRejectReason = jsonStr(doc["reason"]);
+    regState = REG_REJECTED;
+    Serial.printf("[MQTT] Registration refused (%s). Remove the board from the other account, or hold BOOT 5 s "
+                  "to set it up again.\n", regRejectReason.c_str());
+  }
+  else if (type == "start_session") {
+    if (selfTest.running) finishSelfTest();
+    if (gameLive()) stopGameHardware();
+    endSession();
+    sessionId = jsonStr(doc["session_id"]);
+    gameState = G_SESSION;
+    JsonDocument ack;
+    ack["type"] = "session_ack";
+    ack["session_id"] = sessionId;
+    publishJson(tStatus, ack, false);
+    // Asleep: the backend gets its answer, then the session is ended straight away (the player is told why).
+    if (powerSave) cancelSession("power_save");
+  }
+  else if (type == "preset") {
+    String sid = jsonStr(doc["session_id"]);
+    if (gameLive() && (sid.length() == 0 || sid == sessionId)) {
+      // Never swap the route under a running game.
+      Serial.println("[CMD] preset while a game is running - ignored.");
+      publishGameError("busy");
+      return;
+    }
+    adoptSession(doc);
+    if (sessionId.length() == 0) { Serial.println("[CMD] preset without session - ignored."); return; }
+    if (boardMode == "manual") { Serial.println("[CMD] Manual mode - preset ignored."); publishGameError("manual_mode"); return; }
+    route.clear();
+    for (JsonVariant p : doc["path"].as<JsonArray>()) {
+      Step s;
+      if (p.is<JsonArray>()) { s.hole = p[0] | -1; s.hand = jsonStr(p[1]); }
+      else { s.hole = p | -1; s.hand = ""; }
+      if (s.hole >= 0) route.push_back(s);
+    }
+    presetName = jsonStr(doc["name"]);
+    curCourse = presetName.length() ? presetName : "Select Preset";
+    gameState = G_PRESET;
+    Serial.printf("[GAME] Preset '%s' loaded, %d steps\n", presetName.c_str(), (int)route.size());
+    JsonDocument ev;
+    ev["type"] = "preset_loaded";
+    publishSessionEvent(ev);
+  }
+  else if (type == "start_game") {
+    if (!gameLive()) adoptSession(doc);
+    startGame();
+  }
+  else if (type == "pause_game" || type == "resume_game") {
+    String sid = jsonStr(doc["session_id"]);
+    if (sid.length() && sid != sessionId) { publishGameError("no_session", sid); return; }
+    if (type == "pause_game") pauseGame(); else resumeGame();
+  }
+  else if (type == "end_game") {
+    // Only the game it names (an old end_game must not end the next player's game).
+    String sid = jsonStr(doc["session_id"]);
+    if (sid.length() && sid != sessionId) { Serial.println("[CMD] end_game for another session - ignored."); return; }
+    if (gameLive()) finishGame();
+    else endSession();
+  }
+  else if (type == "startPairing") {
+    // Renewed every few minutes while the owner app's Add a module screen is open.
+    if (!pairingMode) reportedPairing = "-";
+    pairingMode = true;
+    pairingUntil = millis() + PAIRING_WINDOW_MS;
+    Serial.println("[PAIR] Pairing mode ON (5 min).");
+    // Only modules that are in pairing mode now (not every module ever seen) are offered.
+    reportPairing();
+  }
+  else if (type == "stopPairing") {
+    pairingMode = false;
+    Serial.println("[PAIR] Pairing mode OFF.");
+  }
+  else if (type == "identify_module") {
+    int i = resolveModule(doc);
+    if (i < 0) return;
+    // A module that isn't in the game yet can blink any time (that's how new modules are found).
+    if (slaves[i].registered && refuseDuringGame(type)) return;
+    sendTo(i, "LED:ALL_ON");
+    slaves[i].ledOffAt = millis() + IDENTIFY_MS;
+  }
+  else if (type == "registerModule") {
+    String id = jsonStr(doc["hardwareId"]);
+    id.toUpperCase();
+    int i = findById(id);
+    if (i < 0) {
+      uint8_t mac[6];
+      if (!strToMac(id, mac)) { Serial.println("[CMD] registerModule: bad hardwareId"); return; }
+      i = addSlave(mac);
+      if (i < 0) return;
+    }
+    slaves[i].registered = true;
+    slaves[i].active = true;
+    slaves[i].index = doc["index"] | 0;
+    slaves[i].pairReqAt = 0;
+    saveModules();
+    Serial.printf("[CMD] Registered %s as index %d\n", slaves[i].id.c_str(), slaves[i].index);
+    // The module waits in pairing mode until it's added: now it's this board's (it flashes green).
+    sendTo(i, "PAIRED");
+    reportPairing();
+    publishModuleFw(i);   // reported before it was registered: the backend only keeps it for registered modules
+  }
+  else if (type == "set_module_state") {
+    int i = resolveModule(doc);
+    if (i < 0) return;
+    slaves[i].active = doc["isActive"] | true;
+    if (!slaves[i].active && slaves[i].streaming && gameLive()) {
+      // Switched off mid-game: its holes are skipped from now on.
+      sendTo(i, "SENSOR:OFF");
+      sendTo(i, "LED:-1");
+      slaves[i].streaming = false;
+      if (litSlave == i) litSlave = -1;
+    }
+    saveModules();
+    publishModuleState(i);
+  }
+  else if (type == "removeModule") {
+    int i = resolveModule(doc);
+    if (i < 0) return;
+    // The hole map points at modules by position, which removing one shifts: end the game first.
+    if (gameLive()) finishGame();
+    if (selfTest.running) finishSelfTest();
+    sendTo(i, "SENSOR:OFF");
+    sendTo(i, "LED:-1");
+    sendTo(i, "UNPAIR");      // the module forgets this board and waits to be paired again
+    delay(30);                // let the send go out before the peer is removed
+    esp_now_del_peer(slaves[i].mac);
+    Serial.printf("[CMD] Removed module %s\n", slaves[i].id.c_str());
+    slaves.erase(slaves.begin() + i);
+    litSlave = -1;
+    saveModules();
+  }
+  else if (type == "identifyHole") {
+    int i = resolveModule(doc);
+    if (i < 0 || refuseDuringGame(type)) return;
+    int hole = doc["index"] | 0;
+    if (hole < 0 || hole >= MAX_SENSORS) return;
+    sendTo(i, "LED:" + String(hole));
+    slaves[i].ledOffAt = millis() + IDENTIFY_MS;
+  }
+  else if (type == "syncHole") {
+    int i = resolveModule(doc);
+    if (i < 0 || !doc["layout"].is<JsonArray>()) { publishSyncResult("error"); return; }
+    if (gameLive()) { Serial.println("[SYNC] Busy with a game - not applied."); publishSyncResult("busy"); return; }
+    slaves[i].layout = layoutFromJson(doc["layout"].as<JsonArrayConst>());
+    if (slaves[i].layout.length()) sendTo(i, "SYNC:" + slaves[i].layout);
+    saveModules();
+    publishSyncResult("success");
+  }
+  else if (type == "turnOnHole") {
+    int i = resolveModule(doc);
+    if (i < 0 || refuseDuringGame(type)) return;
+    int hole = doc["index"] | 0;
+    if (hole < 0 || hole >= MAX_SENSORS) return;
+    slaves[i].ledOffAt = 0;   // stays on (LED test), unlike identifyHole's blink...
+    slaves[i].testUntil = millis() + TEST_IDLE_MS;   // ...until the test is left idle
+    sendTo(i, "LED:" + String(hole));
+  }
+  else if (type == "irTroubleshoot" || type == "troubleshootSensor") {
+    if (refuseDuringGame(type)) return;
+    startIrTroubleshoot(resolveModule(doc));
+  }
+  else if (type == "self_test" || type == "troubleshootAllModule") {
+    startSelfTest();
+  }
+  else if (type == "troubleshootLed") {
+    int i = resolveModule(doc);
+    if (i < 0 || refuseDuringGame(type)) return;
+    slaves[i].ledOffAt = 0;
+    slaves[i].testUntil = millis() + TEST_IDLE_MS;
+    sendTo(i, "LED:ALL_ON");
+  }
+  else if (type == "exit") {
+    if (gameLive()) return;   // a stray exit must not switch off a running game's sensors
+    if (doc["hardwareId"].isNull() && doc["slaveIdx"].isNull()) {
+      for (size_t i = 0; i < slaves.size(); i++) stopTroubleshoot(i);
+    } else {
+      stopTroubleshoot(resolveModule(doc));
+    }
+  }
+  else {
+    Serial.printf("[CMD] Unknown type '%s' ignored.\n", type.c_str());
+  }
+}
+
+void onMqttMessage(char *topic, byte *payload, unsigned int len) {
+  JsonDocument doc;
+  if (deserializeJson(doc, (const char *)payload, len)) {
+    Serial.printf("[MQTT <-] %s : invalid JSON\n", topic);
+    return;
+  }
+  String t = String(topic);
+  String type = doc["type"] | "";
+  Serial.printf("[MQTT <-] %s type=%s\n", topic, type.c_str());
+
+  if (t == tCmdSync) {
+    if (type == "Sync_layout") handleSyncLayout(doc);
+    return;
+  }
+  if (t == tCmd) handleBackendCmd(type, doc);
+}
+
+// ================= ESP-NOW callback (Wi-Fi task: copy only, no logic) =================
+void OnDataRecv(const esp_now_recv_info *info, const uint8_t *incomingData, int len) {
+  Packet p;
+  memcpy(p.mac, info->src_addr, 6);
+  p.len = len > 250 ? 250 : len;
+  memcpy(p.data, incomingData, p.len);
+  xQueueSend(rxQueue, &p, 0);
+}
+
+// ================= incoming packet handling =================
+void parseData(int idx, const String &body) {
+  Slave &sl = slaves[idx];
+  int start = 0;
+  while (start < (int)body.length()) {
+    int comma = body.indexOf(',', start);
+    String pair = (comma == -1) ? body.substring(start) : body.substring(start, comma);
+    int colon = pair.indexOf(':');
+    if (colon > 0) {
+      int s = pair.substring(0, colon).toInt();
+      int v = pair.substring(colon + 1).toInt();
+      if (s >= 0 && s < MAX_SENSORS && v >= 0) {   // negative = the module couldn't read it
+        // Games and the sensor test judge pegs against each sensor's own starting value (detectPeg), which is
+        // what tells left from right; this fixed threshold is only the raw "hit" kept for the serial log.
+        bool hit = IR_HIT_WHEN_BELOW ? (v < IR_HIT_THRESHOLD) : (v > IR_HIT_THRESHOLD);
+        // The self-test: a reading off the ADC's ends means the sensor works (see SENSOR_RAIL_LOW/HIGH).
+        bool stuck = v <= SENSOR_RAIL_LOW || v >= SENSOR_RAIL_HIGH;
+        sl.lastVal[s] = v;
+        sl.hitState[s] = hit;
+        if (sl.irForward) {
+          detectPeg(sl, s, v);
+        } else if (gameState == G_RUNNING && sl.streaming) {
+          int dir = detectPeg(sl, s, v);
+          if (dir) onHit(idx, s, dir > 0 ? "1" : "0");
+        }
+        if (selfTest.running) {
+          sl.stGot = true;
+          sl.stSeen |= (1 << s);
+          if (!stuck) sl.stClear |= (1 << s);
+        }
+      }
+    }
+    if (comma == -1) break;
+    start = comma + 1;
+  }
+
+  if (sl.irForward && millis() - sl.lastIrForward >= IR_FORWARD_INTERVAL_MS) {
+    sl.lastIrForward = millis();
+    JsonDocument doc;
+    doc["type"] = "irSensorData";
+    JsonObject data = doc["data"].to<JsonObject>();
+    data["hardwareId"] = sl.id;
+    data["slaveIdx"] = slaveIdxOf(idx);
+    data["threshold"] = IR_HIT_THRESHOLD;
+    data["hitWhenBelow"] = IR_HIT_WHEN_BELOW;
+    // For the owner app's "Set left" / "Set right" (see onSetPegThresholds): always rightUp = false and the
+    // range half-width as both thresholds, and the real centres in `ranges` (-1 = not set).
+    data["pegRight"] = rangeHalf;
+    data["pegLeft"] = rangeHalf;
+    data["rightUp"] = false;
+    JsonObject ranges = data["ranges"].to<JsonObject>();
+    ranges["left"] = rangeLeft;
+    ranges["right"] = -1;   // right = anything outside the left range
+    ranges["half"] = rangeHalf;   // the owner's padding
+    JsonObject values = data["values"].to<JsonObject>();
+    JsonObject hits = data["hits"].to<JsonObject>();
+    // Same left/right detection as a game: "L" / "R" / "" per sensor. `baselines` are all 0, so the app shows
+    // each sensor's raw reading (and its "Set" buttons work, see onSetPegThresholds); the real empty values are
+    // in `empty` (absent while still being measured, at most BASELINE_MAX_MS).
+    JsonObject hands = data["hands"].to<JsonObject>();
+    JsonObject baselines = data["baselines"].to<JsonObject>();
+    JsonObject empty = data["empty"].to<JsonObject>();
+    for (int s = 0; s < MAX_SENSORS; s++) {
+      if (sl.lastVal[s] < 0) continue;
+      String k = String(s);
+      values[k] = sl.lastVal[s];
+      hits[k] = sl.pegDir[s] != 0;   // true = a peg is in this hole
+      hands[k] = sl.pegDir[s] > 0 ? "R" : sl.pegDir[s] < 0 ? "L" : "";
+      baselines[k] = 0;
+      if (sl.baseReady[s]) empty[k] = sl.baseline[s];
+    }
+    publishJson(tEvents, doc, false);
+  }
+}
+
+void handlePacket(const Packet &p) {
+  String msg;
+  msg.reserve(p.len);
+  for (int i = 0; i < p.len; i++) msg += (char)p.data[i];
+
+  int idx = findSlave(p.mac);
+
+  // A module of this board finding it again (it restarted, or lost the link): give it back its settings. Only
+  // modules this board has; anyone else's reconnect isn't for us, and never shows as a new module.
+  if (msg == "RECONNECT") {
+    // Not one of ours (removed in the app while it was off, or this board forgot it): ignored, and so is the
+    // PAIR_REQ older module firmware sends right after it - only pairing mode (BOOT held 3 s) offers a module.
+    if (idx < 0 || !slaves[idx].registered) {
+      noteReconnect(p.mac);
+      return;
+    }
+    Serial.printf(">>> S%d reconnecting [%s] <<<\n", idx + 1, slaves[idx].id.c_str());
+    slaves[idx].lastSeen = millis();
+    slaves[idx].restoreAt = millis() + RESTORE_DELAY_MS;
+    sendRaw(p.mac, "ACK");
+    return;
+  }
+
+  if (msg == "PAIR_REQ") {
+    // A module in pairing mode (BOOT held 3 s): only noticed while this board is in pairing mode too.
+    if (!pairingMode) return;
+    // Older module firmware looking for its remembered board (RECONNECT, then PAIR_REQ): not pairing mode.
+    if ((idx < 0 || !slaves[idx].registered) && justReconnected(p.mac)) return;
+    // Already this board's module: it's added, so say so; it leaves pairing mode and gets its settings back.
+    if (idx >= 0 && slaves[idx].registered) {
+      slaves[idx].lastSeen = millis();
+      slaves[idx].restoreAt = millis() + RESTORE_DELAY_MS;
+      sendRaw(p.mac, "ACK");
+      sendRaw(p.mac, "PAIRED");
+      return;
+    }
+    if (idx < 0) {
+      idx = addSlave(p.mac);
+      if (idx < 0) return;
+      Serial.printf(">>> Module in pairing mode S%d [%s] <<<\n", idx + 1, slaves[idx].id.c_str());
+    }
+    bool wasPairing = slaves[idx].pairReqAt && millis() - slaves[idx].pairReqAt < PAIR_ACTIVE_MS;
+    slaves[idx].lastSeen = millis();
+    slaves[idx].pairReqAt = millis();
+    sendRaw(p.mac, "ACK");
+    // For owner apps from before pairing_candidates: one new module found.
+    if (!wasPairing && modulesInPairing().size() == 1) publishModulesDiscovered(slaves[idx].id);
+    reportPairing();
+    return;
+  }
+
+  if (idx < 0) return;   // not registered / discovered: ignore
+  slaves[idx].lastSeen = millis();
+
+  if (msg == "HB") return;   // link check answer
+  // A module's own button held 7 s: the same as this board's reset button (game cleared, backend told, restart).
+  // Only from a module this board has added.
+  if (msg == "RESTART_REQ") {
+    if (!slaves[idx].registered) return;
+    Serial.printf("[RESET] S%d [%s] asked for a restart (its button held 7 s).\n", idx + 1, slaves[idx].id.c_str());
+    restartBoard();
+    return;
+  }
+  if (msg.startsWith("OTA:FAILED:")) {
+    // OTA:FAILED:<why>:<version it installed>:<version it runs>, from a module that restarted into an update.
+    String rest = msg.substring(11);
+    int c1 = rest.indexOf(':'), c2 = rest.indexOf(':', c1 + 1);
+    if (c1 > 0 && c2 > c1) {
+      Serial.printf("[OTA] %s: update didn't take (%s)\n", slaves[idx].id.c_str(), rest.c_str());
+      publishOtaOutcome("module", slaves[idx].id, rest.substring(c1 + 1, c2), rest.substring(c2 + 1), rest.substring(0, c1).c_str());
+    }
+    return;
+  }
+  if (msg.startsWith("OTA:")) { otaOnModuleReply(idx, msg); return; }
+  if (msg.startsWith("VER:")) {
+    String fw = msg.substring(4);
+    fw.trim();
+    if (fw.length() && fw.length() <= 32 && fw != slaves[idx].fw) {
+      slaves[idx].fw = fw;
+      Serial.printf("[S%d] firmware %s\n", idx + 1, fw.c_str());
+      if (slaves[idx].registered) publishModuleFw(idx);
+    }
+    return;
+  }
+  if (msg.startsWith("DATA:")) {
+    parseData(idx, msg.substring(5));
+    if (!quietData) Serial.printf("[S%d] %s\n", idx + 1, msg.c_str());
+  } else {
+    Serial.printf("[S%d msg] %s\n", idx + 1, msg.c_str());
+  }
+}
+
+// ---------- restore layout/stream after re-pair, identify and test timers, link checks ----------
+void processTimers() {
+  for (size_t i = 0; i < slaves.size(); i++) {
+    Slave &s = slaves[i];
+    if (s.restoreAt && (long)(millis() - s.restoreAt) >= 0) {
+      s.restoreAt = 0;
+      Serial.printf("[RESTORE] Re-sending settings to S%d\n", i + 1);
+      if (s.irForward || selfTest.running) sendTo(i, "SYNC:" + ALL_SENSORS);
+      else if (s.layout.length() > 0) sendTo(i, "SYNC:" + s.layout);
+      if (s.streaming && !powerSave) sendTo(i, "SENSOR:ON");
+      else sendTo(i, "SENSOR:OFF");
+      if (gameState == G_RUNNING && litSlave == (int)i && stepIdx < route.size() && holePlayable(route[stepIdx].hole))
+        sendTo(i, ledCommand(holeMap[route[stepIdx].hole].sensor, route[stepIdx].hand));
+      else if (!s.testUntil) sendTo(i, "LED:-1");
+    }
+    if (s.ledOffAt && (long)(millis() - s.ledOffAt) >= 0) {
+      s.ledOffAt = 0;
+      sendTo(i, "LED:-1");
+    }
+    // An LED or sensor test the owner app walked away from (closed, crashed, lost signal).
+    if (s.testUntil && (long)(millis() - s.testUntil) >= 0) {
+      Serial.printf("[TEST] S%d test left idle - stopping it.\n", i + 1);
+      stopTroubleshoot(i);
+    }
+  }
+  if (pairingMode && (long)(millis() - pairingUntil) >= 0) {
+    pairingMode = false;
+    Serial.println("[PAIR] Pairing window expired.");
+  }
+  // A module that left pairing mode (BOOT held 3 s again, or it timed out) drops off the list.
+  if (pairingMode && millis() - lastPairReport >= PAIR_REPORT_MS) {
+    lastPairReport = millis();
+    reportPairing();
+  }
+  // ESP-NOW doesn't resend lost packets, and a module's NeoPixel data can glitch while its radio is busy:
+  // either way a ring can end up stuck lit (or dark) and stay that way. During a game, re-send what every
+  // module should be showing - the target ring on the lit module, all off everywhere else.
+  if (gameState == G_RUNNING && millis() - lastLedRefresh >= LED_REFRESH_MS) {
+    lastLedRefresh = millis();
+    bool haveTarget = gameReady && stepIdx < route.size() && holePlayable(route[stepIdx].hole);
+    for (int i : registeredOrder()) {
+      if (!slaves[i].streaming) continue;
+      if (haveTarget && i == litSlave) sendRaw(slaves[i].mac, ledCommand(holeMap[route[stepIdx].hole].sensor, route[stepIdx].hand));
+      else sendRaw(slaves[i].mac, "LED:-1");
+    }
+  }
+
+  // Link check: modules answer HB, and treat silence from here as a lost link (then reconnect themselves).
+  // Every module it knows, registered or not: one left out would lose the link and keep re-pairing.
+  if (millis() - lastPing >= PING_INTERVAL_MS) {
+    lastPing = millis();
+    for (auto &s : slaves) {
+      sendRaw(s.mac, "PING");
+      if (powerSave) sendRaw(s.mac, "SLEEP");   // a module that missed it, restarted or reconnected goes back to sleep
+    }
+  }
+}
+
+// ---------- serial command interface ----------
+void printHelp() {
+  Serial.println("\n--- Commands (target = slave number or 'all') ---");
+  Serial.println("  list                     : show known modules");
+  Serial.println("  show                     : table of last sensor values");
+  Serial.println("  sync <t> <0,1,2,...>     : set which sensors slave reads");
+  Serial.println("  sensor <t> on|off        : start/stop DATA streaming");
+  Serial.println("  led <t> <0-11>|off|all   : light ring / all off / all on");
+  Serial.println("  send <t> <text>          : send raw text");
+  Serial.println("  selftest                 : run the self-test and print the report");
+  Serial.println("  quiet                    : toggle printing of DATA packets");
+  Serial.println("  status                   : Wi-Fi / MQTT / pairing / game state");
+  Serial.println("  pair                     : toggle pairing mode locally");
+  Serial.println("  mode online|manual       : report board_mode");
+  Serial.println("  qr                       : print QR code JSON");
+  Serial.println("  reset                    : forget Wi-Fi/owner -> BLE setup");
+  Serial.println("  power                    : power saving on/off (same as holding SW7 5 s)");
+  Serial.println("  panel                    : front panel (MCP23017) pins, buttons, buzzer test");
+  Serial.println("  pause                    : same as pressing SW6 start/stop (start / pause / resume)");
+  Serial.println("  beep [name|all]          : list / play the buzzer sounds");
+  Serial.println("  i2cscan                  : list every device on the I2C bus");
+  Serial.println("  help                     : this menu");
+  Serial.println("  (anything else is broadcast raw to all slaves)");
+  Serial.println("-------------------------------------------------");
+}
+
+// returns -1 for all, -2 invalid, else slave index
+int parseTarget(const String &t) {
+  if (t.equalsIgnoreCase("all")) return -1;
+  int n = t.toInt();
+  if (n >= 1 && n <= (int)slaves.size()) return n - 1;
+  Serial.printf("[ERROR] Invalid target '%s' (have %d slaves)\n", t.c_str(), slaves.size());
+  return -2;
+}
+
+void applyToTargets(int target, void (*fn)(Slave &)) {
+  if (target == -1) for (auto &s : slaves) fn(s);
+  else fn(slaves[target]);
+}
+
+String gArg; // scratch for applyToTargets lambdas
+
+void handleCommand(String input) {
+  int sp1 = input.indexOf(' ');
+  String cmd = (sp1 == -1) ? input : input.substring(0, sp1);
+  String rest = (sp1 == -1) ? "" : input.substring(sp1 + 1);
+  rest.trim();
+  int sp2 = rest.indexOf(' ');
+  String targetStr = (sp2 == -1) ? rest : rest.substring(0, sp2);
+  String arg = (sp2 == -1) ? "" : rest.substring(sp2 + 1);
+  arg.trim();
+  cmd.toLowerCase();
+
+  if (cmd == "help") { printHelp(); return; }
+  if (cmd == "qr") { printQr(); return; }
+  if (cmd == "reset") { factoryReset(false); return; }
+  if (cmd == "selftest") { startSelfTest(); return; }
+  if (cmd == "power") { if (powerSave) exitPowerSave(); else enterPowerSave(); return; }
+  if (cmd == "pause") { startStopPressed(); return; }
+  if (cmd == "beep") {
+    // beep            : list the sounds
+    // beep <name>     : play one          beep all : play every sound, one after another
+    if (!panelOk) { Serial.println("[BEEP] Front panel not found - no buzzer."); return; }
+    for (const BeepSound &b : BEEP_SOUNDS) {
+      if (targetStr.length() == 0) { Serial.printf("  %s\n", b.name); continue; }
+      if (targetStr != "all" && targetStr != b.name) continue;
+      Serial.printf("[BEEP] %s\n", b.name);
+      beepBlocking(b.pattern, b.len);
+      if (targetStr == "all") delay(800);
+    }
+    return;
+  }
+  if (cmd == "i2cscan") { panelScan(true); return; }
+  if (cmd == "panel") {
+    Serial.printf("Front panel: %s at 0x%02X (SDA %d, SCL %d) | game state '%s' | power saving %s\n",
+                  panelOk ? "OK" : "NOT FOUND", panelAddr, PANEL_SDA, PANEL_SCL, stateName(), powerSave ? "ON" : "off");
+    uint16_t gpio, dir, pu;
+    if (mcpRead16(MCP_GPIOA, gpio)) printPanelRaw("Now:", gpio);
+    if (mcpRead16(MCP_IODIRA, dir) && mcpRead16(MCP_GPPUA, pu)) Serial.printf("  IODIR=0x%04X GPPU=0x%04X idle=0x%04X\n", dir, pu, panelIdle);
+    for (auto &b : panelBtns) Serial.printf("  %-15s pin %2d (%s%d) : %s\n", b.name, b.pin, b.pin >= 8 ? "GPB" : "GPA", b.pin % 8, b.down ? "DOWN" : "up");
+    BEEP(BEEP_CLICK);
+    return;
+  }
+
+  if (cmd == "status") {
+    Serial.printf("Board id: %s | owner: %s | firmware %s\n", boardId.c_str(), userId.length() ? userId.c_str() : "(none)", FW_VERSION);
+    if (otaActive()) Serial.printf("Updating %s: %d%%\n", otaUpdatingSelf() ? "this board" : ota.hardwareId.c_str(), otaPercent());
+    Serial.printf("Wi-Fi: %s ch %d | MQTT: %s | kept messages: %d\n", WiFi.status() == WL_CONNECTED ? "connected" : "down",
+                  WiFi.channel(), mqtt.connected() ? "connected" : "down", (int)outbox.size());
+    Serial.printf("Pairing: %s | mode: %s | game state: %s | session: %s\n", pairingMode ? "ON" : "OFF",
+                  boardMode.c_str(), stateName(), sessionId.c_str());
+    Serial.printf("Front panel: %s | power saving: %s\n", panelOk ? "OK" : "not found", powerSave ? "ON" : "off");
+    if (rangesSet()) Serial.printf("Left: up to %d (set from %d, padding %d); right above\n", rangeLeft + rangeHalf, rangeLeft, rangeHalf);
+    else Serial.printf("Hand ranges not set: right +%d, left -%d from empty\n", pegRight, pegLeft);
+    if (gameLive())
+      Serial.printf("Step %d/%d | correct %d wrong %d | %lus\n", (int)stepIdx + 1, (int)route.size(),
+                    correctHits, wrongHits, elapsedSec());
+    return;
+  }
+
+  if (cmd == "pair") {
+    pairingMode = !pairingMode;
+    pairingUntil = millis() + PAIRING_WINDOW_MS;
+    Serial.printf("[PAIR] Pairing mode %s\n", pairingMode ? "ON (5 min)" : "OFF");
+    return;
+  }
+
+  if (cmd == "mode") {
+    targetStr.toLowerCase();
+    if (targetStr != "online" && targetStr != "manual") { Serial.println("[ERROR] use online|manual"); return; }
+    boardMode = targetStr;
+    JsonDocument doc;
+    doc["type"] = "board_mode";
+    doc["mode"] = boardMode;
+    publishSessionEvent(doc);
+    return;
+  }
+
+  if (cmd == "list" || cmd == "devices") {
+    Serial.println("\n--- Modules ---");
+    if (slaves.empty()) Serial.println("No devices registered.");
+    for (size_t i = 0; i < slaves.size(); i++) {
+      Serial.printf("S%d  %s  fw %s  %s idx=%d slaveIdx=%d %s layout=[%s]  stream=%s  seen %s%s\n", i + 1,
+                    slaves[i].id.c_str(), slaves[i].fw.length() ? slaves[i].fw.c_str() : "?",
+                    slaves[i].registered ? "REG" : "new", slaves[i].index, slaveIdxOf(i),
+                    slaves[i].active ? "active" : "inactive", slaves[i].layout.c_str(),
+                    slaves[i].streaming ? "ON" : "OFF",
+                    slaves[i].lastSeen ? (String((millis() - slaves[i].lastSeen) / 1000) + "s ago").c_str() : "never",
+                    slaves[i].registered && !moduleAlive(i) ? "  (NOT RESPONDING)" : "");
+    }
+    Serial.println("---------------");
+    return;
+  }
+
+  if (cmd == "show") {
+    Serial.print("\n     ");
+    for (int s = 0; s < MAX_SENSORS; s++) Serial.printf("%6d", s);
+    Serial.println();
+    for (size_t i = 0; i < slaves.size(); i++) {
+      Serial.printf("S%-3d ", i + 1);
+      for (int s = 0; s < MAX_SENSORS; s++) {
+        if (slaves[i].lastVal[s] < 0) Serial.print("     -");
+        else Serial.printf("%6d", slaves[i].lastVal[s]);
+      }
+      Serial.println();
+    }
+    return;
+  }
+
+  if (cmd == "quiet") {
+    quietData = !quietData;
+    Serial.printf("DATA printing %s\n", quietData ? "OFF" : "ON");
+    return;
+  }
+
+  if (cmd == "sync" || cmd == "sensor" || cmd == "led" || cmd == "send") {
+    if (slaves.empty()) { Serial.println("[ERROR] No slaves paired."); return; }
+    if (targetStr.length() == 0 || arg.length() == 0) { printHelp(); return; }
+    int target = parseTarget(targetStr);
+    if (target == -2) return;
+
+    if (cmd == "sync") {
+      arg.replace(" ", "");
+      gArg = layoutFromList(parseLayout(arg));
+      applyToTargets(target, [](Slave &s) { s.layout = gArg; });
+      sendTo(target, "SYNC:" + gArg);
+      saveModules();
+    }
+    else if (cmd == "sensor") {
+      arg.toLowerCase();
+      if (arg != "on" && arg != "off") { Serial.println("[ERROR] use on|off"); return; }
+      gArg = arg;
+      applyToTargets(target, [](Slave &s) { s.streaming = (gArg == "on"); });
+      sendTo(target, arg == "on" ? "SENSOR:ON" : "SENSOR:OFF");
+    }
+    else if (cmd == "led") {
+      arg.toLowerCase();
+      if (arg == "off") sendTo(target, "LED:-1");
+      else if (arg == "all") sendTo(target, "LED:ALL_ON");
+      else {
+        int ring = arg.toInt();
+        if (ring < 0 || ring >= MAX_SENSORS || (ring == 0 && arg != "0")) {
+          Serial.println("[ERROR] ring must be 0-11, off, or all");
+          return;
+        }
+        sendTo(target, "LED:" + String(ring));
+      }
+    }
+    else if (cmd == "send") {
+      sendTo(target, arg);
+    }
+    return;
+  }
+
+  // Fallback: broadcast raw text to all slaves
+  if (slaves.empty()) { Serial.println("[ERROR] No slaves paired."); return; }
+  sendTo(-1, input);
+}
+
+void initDisplay() {
+  HUB75_I2S_CFG mxconfig(PANEL_RES_X, PANEL_RES_Y, PANEL_CHAIN);
+  dma_display = new MatrixPanel_I2S_DMA(mxconfig);
+  dma_display->begin();
+  dma_display->setBrightness8(DISPLAY_BRIGHTNESS);
+  displayBrightness = DISPLAY_BRIGHTNESS;
+  dma_display->clearScreen();
+
+  myBLACK   = dma_display->color565(0, 0, 0);
+  myWHITE   = dma_display->color565(255, 255, 255);
+  myRED     = dma_display->color565(255, 0, 0);
+  myGREEN   = dma_display->color565(0, 255, 0);
+  myBLUE    = dma_display->color565(0, 0, 255);
+  myCYAN    = dma_display->color565(0, 255, 255);
+  myMAGENTA = dma_display->color565(255, 0, 255);
+  myYELLOW  = dma_display->color565(255, 255, 0);
+  myTEAL    = dma_display->color565(0, 128, 128);
+  myORANGE  = dma_display->color565(255, 165, 0);
+  myPURPLE  = dma_display->color565(128, 0, 128);
+}
+
+void setup() {
+  Serial.begin(115200);
+  delay(500);
+  pinMode(BUTTON_PIN, INPUT_PULLUP);
+
+  prefs.begin("board", false);
+
+  uint8_t staMac[6];
+  esp_read_mac(staMac, ESP_MAC_WIFI_STA);
+  boardId = macToStr(staMac);
+  userId = prefs.getString("userId", "");
+  rangeLeft = prefs.getInt("rangeL", -1);
+  rangeHalf = constrain(prefs.getInt("rangeH", PEG_RANGE_HALF), PEG_PADDING_MIN, PEG_PADDING_MAX);
+
+  String base = "devices/" + boardId;
+  tReg        = base + "/reg";
+  tStatus     = base + "/status";
+  tEvents     = base + "/events";
+  tSyncResult = base + "/sync_result";
+  tCmd        = base + "/cmd";
+  tCmdSync    = base + "/command/sync";
+
+  Serial.printf("\nBoard id: %s\n", boardId.c_str());
+
+  // The display starts first, so every step from here on (Bluetooth setup, joining Wi-Fi) shows on it.
+  initDisplay();
+  panelBegin();
+  showUpdate();
+
+  String ssid = prefs.getString("ssid", "");
+  String pass = prefs.getString("pass", "");
+  if (ssid.length() == 0) runSetupMode(false);   // never returns
+
+  Serial.printf("Connecting to Wi-Fi '%s'...\n", ssid.c_str());
+  WiFi.mode(WIFI_STA);
+  WiFi.begin(ssid.c_str(), pass.c_str());
+  unsigned long t0 = millis();
+  bootPhase = BP_WIFI;
+  wifiSsid = ssid;
+  wifiStartedAt = t0;
+  while (WiFi.status() != WL_CONNECTED) {
+    checkFactoryButton();
+    showUpdate();
+    for (int k = 0; k < 50; k++) { pollPanel(); delay(10); }   // SW8 works while joining Wi-Fi
+    if (millis() - t0 > WIFI_TIMEOUT_MS) {
+      Serial.println("\n[WIFI] Could not connect - falling back to BLE setup.");
+      WiFi.disconnect(true);
+      WiFi.mode(WIFI_OFF);
+      runSetupMode(true);                         // never returns
+    }
+    Serial.print(".");
+  }
+  WiFi.setSleep(false);   // modem sleep makes ESP-NOW miss packets
+  WiFi.setAutoReconnect(true);
+
+  Serial.println("\nWi-Fi Connected!");
+  Serial.print("IP Address: ");
+  Serial.println(WiFi.localIP());
+
+  ensureSecret();
+  printQr();
+  bootPhase = BP_RUNNING;
+  showUpdate();
+
+  uint8_t primaryChan;
+  wifi_second_chan_t secondChan;
+  esp_wifi_get_channel(&primaryChan, &secondChan);
+  Serial.printf("Master locked to Router Channel: %d\n", primaryChan);
+
+  rxQueue = xQueueCreate(64, sizeof(Packet));
+  if (esp_now_init() != ESP_OK) {
+    Serial.println("ESP-NOW Init Failed - restarting.");
+    delay(1000);
+    ESP.restart();
+  }
+  esp_now_register_recv_cb(OnDataRecv);
+  loadModules();
+  resetModulesAfterBoot();
+
+  mqtt.setServer(MQTT_HOST, MQTT_PORT);
+  mqtt.setBufferSize(MQTT_BUFFER_BYTES);
+  mqtt.setKeepAlive(30);
+  mqtt.setSocketTimeout(MQTT_SOCKET_TIMEOUT_S);
+  mqtt.setCallback(onMqttMessage);
+
+  Serial.println("Master Ready.");
+  printHelp();
+}
+
+void loop() {
+  checkFactoryButton();
+  pollPanel();
+
+  if (!mqtt.connected()) mqttConnect();
+  else mqtt.loop();
+  // Turned away by the backend: ask again now and then, so the board links up once the other account lets it go.
+  if (regState == REG_REJECTED && mqtt.connected() && millis() - regSentAt > REG_RETRY_MS) {
+    publishDeviceReg();
+    regSentAt = millis();
+  }
+
+  Packet p;
+  while (xQueueReceive(rxQueue, &p, 0) == pdTRUE) handlePacket(p);
+
+  processTimers();
+  processSelfTest();
+  checkGame();
+  processOta();
+  checkModuleStatus();
+
+  if (millis() - lastDisplayRefresh > (gameLive() ? DISPLAY_REFRESH_GAME_MS : DISPLAY_REFRESH_MS)) {
+    if (gameLive()) {
+      TimeMs = elapsedMs();
+      Time = TimeMs / 1000.0f;
+      Score = currentScore();
+    }
+    showUpdate();
+    lastDisplayRefresh = millis();
+  }
+
+  if (Serial.available()) {
+    String input = Serial.readStringUntil('\n');
+    input.trim();
+    if (input.length() > 0) handleCommand(input);
+  }
+}

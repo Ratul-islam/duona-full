@@ -1,0 +1,25 @@
+plugins {
+  id 'com.android.library'
+  id 'expo-module-gradle-plugin'
+}
+
+group = 'com.duonamicarena.owner'
+version = '1.0.0'
+
+android {
+  namespace "expo.modules.espusbserial"
+  defaultConfig {
+    versionCode 1
+    versionName "1.0.0"
+  }
+}
+
+// usb-serial-for-android is published on JitPack (the app's root build.gradle lists it for every project too).
+repositories {
+  maven { url 'https://www.jitpack.io' }
+}
+
+dependencies {
+  // USB-serial drivers for the chips ESP32 boards use: CP210x, CH34x, FTDI, PL2303 and CDC-ACM (ESP32-S3/C3 native USB).
+  implementation 'com.github.mik3y:usb-serial-for-android:3.8.1'
+}

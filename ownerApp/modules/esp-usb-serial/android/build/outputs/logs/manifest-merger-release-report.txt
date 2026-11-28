@@ -1,0 +1,22 @@
+-- Merging decision tree log ---
+manifest
+ADDED from /home/ratul/Desktop/work/duonamic/ownerApp/modules/esp-usb-serial/android/src/main/AndroidManifest.xml:1:1-4:12
+INJECTED from /home/ratul/Desktop/work/duonamic/ownerApp/modules/esp-usb-serial/android/src/main/AndroidManifest.xml:1:1-4:12
+	package
+		INJECTED from /home/ratul/Desktop/work/duonamic/ownerApp/modules/esp-usb-serial/android/src/main/AndroidManifest.xml
+	xmlns:android
+		ADDED from /home/ratul/Desktop/work/duonamic/ownerApp/modules/esp-usb-serial/android/src/main/AndroidManifest.xml:1:11-69
+uses-feature#android.hardware.usb.host
+ADDED from /home/ratul/Desktop/work/duonamic/ownerApp/modules/esp-usb-serial/android/src/main/AndroidManifest.xml:3:3-85
+	android:required
+		ADDED from /home/ratul/Desktop/work/duonamic/ownerApp/modules/esp-usb-serial/android/src/main/AndroidManifest.xml:3:58-82
+	android:name
+		ADDED from /home/ratul/Desktop/work/duonamic/ownerApp/modules/esp-usb-serial/android/src/main/AndroidManifest.xml:3:17-57
+uses-sdk
+INJECTED from /home/ratul/Desktop/work/duonamic/ownerApp/modules/esp-usb-serial/android/src/main/AndroidManifest.xml reason: use-sdk injection requested
+INJECTED from /home/ratul/Desktop/work/duonamic/ownerApp/modules/esp-usb-serial/android/src/main/AndroidManifest.xml
+INJECTED from /home/ratul/Desktop/work/duonamic/ownerApp/modules/esp-usb-serial/android/src/main/AndroidManifest.xml
+	android:targetSdkVersion
+		INJECTED from /home/ratul/Desktop/work/duonamic/ownerApp/modules/esp-usb-serial/android/src/main/AndroidManifest.xml
+	android:minSdkVersion
+		INJECTED from /home/ratul/Desktop/work/duonamic/ownerApp/modules/esp-usb-serial/android/src/main/AndroidManifest.xml
