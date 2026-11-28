@@ -36,6 +36,8 @@ type EditRouteDTO = {
   macAddress?: string;
   deviceId?: string;
   difficulty?: number | null;
+  /** False when its arena's layout was updated since it was made. */
+  playable?: boolean;
 };
 
 /** "Peak Gym · Dhaka, Bangladesh" */
@@ -76,14 +78,18 @@ export default function RouteEditorVisualScreen() {
   const userId = useAuthStore((st) => st.user?.id ?? "");
   useEffect(() => setDraftsUser(userId), [userId]);
 
-  const [activeMac, setActiveMac] = useState<string | undefined>(passedMac);
+  // Editing: the route is drawn on its own layout (from when it was made), not the arena's layout now.
+  const [activeMac, setActiveMac] = useState<string | undefined>(isEdit ? undefined : passedMac);
+  // Editing: the route's arena (for blinking holes while connected to it) and whether its layout was updated since.
+  const [editMac, setEditMac] = useState<string | undefined>(undefined);
+  const [layoutUpdated, setLayoutUpdated] = useState(false);
   // A board found in the search: known by its id (players never get its MAC).
   const [activeDeviceId, setActiveDeviceId] = useState<string | undefined>(undefined);
   const [boardName, setBoardName] = useState<string>("");
   // Showing the layout kept on this phone (the server couldn't be reached).
   const [offlineLayout, setOfflineLayout] = useState(false);
   const [modules, setModules] = useState<HardwareModule[]>([]);
-  const [modulesLoading, setModulesLoading] = useState<boolean>(!!passedMac);
+  const [modulesLoading, setModulesLoading] = useState<boolean>(!!passedMac && !isEdit);
 
   // A new route away from the board: pick one you've played on, or search every board by name, gym or city.
   const choosing = !isEdit && !activeMac && !activeDeviceId;
@@ -247,20 +253,22 @@ export default function RouteEditorVisualScreen() {
         setIsPublic(!!found.isPublic);
         setWasPublic(!!found.isPublic);
         setDifficulty(found.difficulty ?? null);
-        if (found.macAddress && !passedMac) {
-          setModulesLoading(true);
-          setActiveMac(found.macAddress);
-        } else if (!found.macAddress && !passedMac) {
-          // A board found in the search (no MAC for players): its layout comes with the route.
-          setModulesLoading(true);
-          try {
-            const board: any = await pathService.getPathBoard(String(pathId));
-            setModules(Array.isArray(board?.data) ? board.data : []);
-            if (found.deviceId) setActiveDeviceId(String(found.deviceId));
-          } finally {
-            setModulesLoading(false);
-          }
+        // Its own layout, as it was when it was made: the route stays on it, even after the owner rearranges
+        // the arena (then it can't be played there any more, and says so).
+        setModulesLoading(true);
+        try {
+          const board: any = await pathService.getPathBoard(String(pathId));
+          setModules(Array.isArray(board?.data) ? board.data : []);
+        } finally {
+          setModulesLoading(false);
         }
+        if (found.deviceId) setActiveDeviceId(String(found.deviceId));
+        if (found.macAddress) {
+          setEditMac(found.macAddress);
+          const kept = cachedBoard(userId, found.macAddress);
+          if (kept?.name) setBoardName(kept.name);
+        }
+        setLayoutUpdated(found.playable === false);
       } catch (e: any) {
         showAlert("Error", e?.message || "Failed to load route.");
         router.back();
@@ -270,7 +278,7 @@ export default function RouteEditorVisualScreen() {
     };
 
     loadRoute();
-  }, [isEdit, pathId, passedMac]);
+  }, [isEdit, pathId, passedMac, userId]);
 
   // The board you're connected to, if any: holes only blink when it's the board this route is for.
   const [liveMac, setLiveMac] = useState<string | null>(null);
@@ -283,7 +291,9 @@ export default function RouteEditorVisualScreen() {
       })
       .catch(() => setLiveMac(null));
   }, []);
-  const canPreview = !!liveMac && !!activeMac && liveMac.toUpperCase() === String(activeMac).toUpperCase();
+  // Not on a route whose arena was rearranged since: its hole numbers no longer match the arena.
+  const previewMac = activeMac ?? (layoutUpdated ? undefined : editMac);
+  const canPreview = !!liveMac && !!previewMac && liveMac.toUpperCase() === String(previewMac).toUpperCase();
 
   /** Blinks the tapped hole on the board, so the player sees which one they're setting. Best effort. */
   const previewHole = (hole: number) => {
@@ -499,6 +509,12 @@ export default function RouteEditorVisualScreen() {
               ) : null}
             </View>
           </View>
+          {layoutUpdated ? (
+            <Text style={[styles.offlineNote, { color: colors.danger }]}>
+              <Ionicons name="git-compare-outline" size={12} color={colors.danger} /> Layout updated: the arena has changed since this
+              route was made. It stays on its original layout (shown here), so it can&apos;t be played on the arena any more.
+            </Text>
+          ) : null}
           {offlineLayout ? (
             <Text style={styles.offlineNote}>
               <Ionicons name="cloud-offline-outline" size={12} color={colors.warning} /> Offline: using the layout saved on this phone.

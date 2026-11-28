@@ -367,7 +367,7 @@ export default function MyRoutesScreen() {
     if (!isOnlineMode) throw new Error("Hardware is in manual mode.");
     
     if (layoutBlocked(selected)) {
-      throw new Error(selected.unplayableReason || "The arena's peg boards have moved since this route was made, so it can't be played.");
+      throw new Error(selected.unplayableReason || "The arena's layout has been updated since this route was made, so it can't be played.");
     }
     if (tooBigForBoard(selected)) {
       throw new Error(`This route needs ${selected.holeCount} holes; the connected arena has ${deviceConnected.holeCount}.`);
@@ -696,12 +696,12 @@ export default function MyRoutesScreen() {
           onUpload={onUpload}
           uploadLabel={
             layoutBlocked(selected)
-              ? "Arena layout changed"
+              ? "Layout updated"
               : tooBigForBoard(selected)
                 ? `Needs ${selected?.holeCount} holes`
                 : uploadLabel
           }
-          notice={layoutBlocked(selected) ? selected?.unplayableReason || "The arena's peg boards have moved since this route was made." : undefined}
+          notice={layoutBlocked(selected) ? selected?.unplayableReason || "The arena's layout has been updated since this route was made, so it can't be played." : undefined}
           
           canToggleLeaderboard={!!selected?.owned}
           isPublic={!!selected?.isPublic}

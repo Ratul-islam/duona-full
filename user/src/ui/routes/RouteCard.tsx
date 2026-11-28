@@ -68,7 +68,7 @@ export function RouteCard({
     <Pressable
       onPress={onPress}
       accessibilityRole="button"
-      accessibilityLabel={`${item.title || "Untitled route"}, ${item.steps} steps${item.grade ? `, ${difficultyLabel(item.grade)}` : ""}, ${item.isPublic ? "public" : "private"}${layoutChanged ? ", arena layout changed, can't be played" : ""}`}
+      accessibilityLabel={`${item.title || "Untitled route"}, ${item.steps} steps${item.grade ? `, ${difficultyLabel(item.grade)}` : ""}, ${item.isPublic ? "public" : "private"}${layoutChanged ? ", arena layout updated, can't be played" : ""}`}
       style={({ pressed }) => [styles.card, pressed && styles.pressed]}
     >
       <View style={styles.body}>
@@ -144,7 +144,7 @@ export function RouteCard({
             {layoutChanged ? (
               <View style={[styles.status, { backgroundColor: colors.dangerSoft }]}>
                 <Ionicons name="git-compare-outline" size={10} color={colors.danger} />
-                <Text style={[styles.statusText, { color: colors.danger }]}>LAYOUT CHANGED</Text>
+                <Text style={[styles.statusText, { color: colors.danger }]}>LAYOUT UPDATED</Text>
               </View>
             ) : null}
             {tooBig ? (

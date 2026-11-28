@@ -43,6 +43,9 @@ const pathSchema = new mongoose.Schema(
       default: undefined,
       select: false,
     },
+    // The arena's layout when the route was saved (peg boards and holes as players see them): the route is drawn
+    // on it, so it looks as it was made even after the owner rearranges the arena (GET /path/:id/board).
+    layout: { type: Array, default: undefined, select: false },
   },
   { timestamps: true }
 );

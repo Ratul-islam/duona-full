@@ -156,7 +156,6 @@ export default function EditLayoutScreen() {
   // Hole numbers are sensor numbers: new holes take the lowest free one, and only the highest can be removed.
   const used = new Set(holes.map((h) => h.index));
   const nextIndex = Array.from({ length: SENSORS_PER_MODULE }, (_, i) => i).find((i) => !used.has(i)) ?? holes.length;
-  const lastIndex = holes.reduce((max, h) => Math.max(max, h.index), -1);
 
   // ---- Messages --------------------------------------------------------------------------------
   const toastId = useRef(0);

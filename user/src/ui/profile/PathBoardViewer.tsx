@@ -50,7 +50,7 @@ export interface PathBoardViewerProps {
   onUpload?: ActionFn;
   uploadLabel?: string;
   uploadBusy?: boolean;
-  /** A warning above the board (e.g. the arena's layout changed since the route was made). */
+  /** A warning above the board (e.g. the arena's layout was updated since the route was made). */
   notice?: string;
   canToggleLeaderboard?: boolean;
   isPublic?: boolean;
@@ -143,17 +143,24 @@ export function PathBoardViewer({
 
   const modules = targetDeviceId || boardOfPathId ? fetchedModules : NO_MODULES;
 
-  // 0. A route's own board, looked up by route (no MAC needed).
+  // 0. A route's own board, as it was when the route was saved (so the route always looks as it was made, even
+  // after the owner rearranged the arena). If that can't be fetched (offline), the arena as it is now.
   useEffect(() => {
-    if (!visible || macAddress || !boardOfPathId) return;
+    if (!visible || !boardOfPathId) return;
     let isMounted = true;
     (async () => {
+      setHardwareLoading(true);
       try {
-        setHardwareLoading(true);
         const res: any = await pathService.getPathBoard(boardOfPathId);
         if (isMounted) setModules(Array.isArray(res?.data) ? res.data : []);
       } catch {
-        if (isMounted) setModules([]);
+        try {
+          const res = targetDeviceId ? await deviceService.get_all_connected_modules(targetDeviceId) : null;
+          const list = (res as any)?.data ?? res ?? [];
+          if (isMounted) setModules(Array.isArray(list) ? list : []);
+        } catch {
+          if (isMounted) setModules([]);
+        }
       } finally {
         if (isMounted) setHardwareLoading(false);
       }
@@ -161,11 +168,11 @@ export function PathBoardViewer({
     return () => {
       isMounted = false;
     };
-  }, [visible, macAddress, boardOfPathId]);
+  }, [visible, boardOfPathId, targetDeviceId]);
 
-  // 1. FETCH EXACT CAD HOLE POSITIONS ON OPEN
+  // 1. No route to look up: the arena as it is now.
   useEffect(() => {
-    if (!visible || (!macAddress && boardOfPathId)) return;
+    if (!visible || boardOfPathId) return;
     if (!targetDeviceId) return;
 
     let isMounted = true;
@@ -188,7 +195,7 @@ export function PathBoardViewer({
     return () => {
       isMounted = false;
     };
-  }, [visible, targetDeviceId, macAddress, boardOfPathId]);
+  }, [visible, targetDeviceId, boardOfPathId]);
 
   // 2. MODAL SPRING ANIMATION
   useEffect(() => {
@@ -305,7 +312,7 @@ export function PathBoardViewer({
                 <View style={[s.notice, { backgroundColor: colors.dangerSoft, borderColor: colors.danger }]} accessibilityRole="alert">
                   <Ionicons name="git-compare-outline" size={18} color={colors.danger} />
                   <View style={s.noticeText}>
-                    <Text style={[s.noticeTitle, { color: colors.danger }]}>ARENA LAYOUT CHANGED</Text>
+                    <Text style={[s.noticeTitle, { color: colors.danger }]}>ARENA LAYOUT UPDATED</Text>
                     <Text style={[s.noticeBody, { color: colors.text }]}>{notice}</Text>
                   </View>
                 </View>

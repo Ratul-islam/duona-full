@@ -8,7 +8,8 @@ import { Device } from "../device/devices.model.js";
 import { Session } from "../session/sessions.model.js";
 import { ratePath, ratingFor, ratingSummary, unratePath } from "./pathRating.service.js";
 import { getCreatorHistory, getMyPrivateProgress, getPathHistory } from "./pathHistory.service.js";
-import { playabilityOnOwnArenas } from "./routeLayout.service.js";
+import { layoutForPlayers, playabilityOnOwnArenas } from "./routeLayout.service.js";
+import { Path } from "./path.model.js";
 
 // Errors are thrown as AppError and formatted by the global error handler.
 
@@ -92,8 +93,8 @@ export const getPathDetails = async (request: FastifyRequest<PathDetailsRoute>, 
 };
 
 /**
- * The layout of the board a route was made on, so the app can draw the route. Anyone who can see the
- * route may see its board's layout; the board's id (MAC address) is not included.
+ * The layout of the board a route was made on, as it was when the route was saved, so the app can draw the
+ * route. Anyone who can see the route may see it; the board's id (MAC address) is not included.
  */
 export const getPathBoard = async (request: FastifyRequest<PathDetailsRoute>, reply: FastifyReply) => {
   const path = await getPathById(request.params.pathId);
@@ -101,6 +102,10 @@ export const getPathBoard = async (request: FastifyRequest<PathDetailsRoute>, re
   const isMine = String((path.userId as any)?._id ?? path.userId) === String(request.user.id);
   if (!path.isPublic && !isMine) throw pathNotFound();
 
+  // The layout it was made on (so it's drawn as made, even after the arena was rearranged); routes from before
+  // layouts were kept get the arena as it is now.
+  const saved = await Path.findById(path._id).select("+layout").lean<{ layout?: unknown[] }>();
+  if (saved?.layout?.length) return sendSuccess(reply, { data: layoutForPlayers(saved.layout) });
   const modules = await getModulesForDevice(path.deviceId as any);
   return sendSuccess(reply, { data: modules.map(toPlayerModule) });
 };

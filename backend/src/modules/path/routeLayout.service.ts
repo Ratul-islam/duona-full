@@ -1,6 +1,6 @@
 import mongoose, { Types } from "mongoose";
 import { AppError } from "../../utils/AppError.js";
-import { sensorsOf } from "../device/devices.service.js";
+import { getModulesForDevice, sensorsOf } from "../device/devices.service.js";
 import { Module } from "../module/module.model.js";
 import { Path, holesNeeded } from "./path.model.js";
 
@@ -16,6 +16,8 @@ import { Path, holesNeeded } from "./path.model.js";
  *  - one of its holes has moved more than a fifth of its peg board's size (a turn counts): not playable;
  *  - otherwise (peg boards added, or renumbered without moving): playable, with its steps renumbered to match.
  * On another arena only the hole count matters, as before. Anchors are never sent to the apps (hardware ids).
+ * The arena's whole layout is kept too, so the route is always drawn and edited as it was made (an edit is
+ * anchored on that layout, so a route made before a rearrangement stays unplayable: make a new one).
  */
 
 export type PathStep = [number, number];
@@ -29,14 +31,18 @@ export type BoardHole = { g: number; hw: string; board: number; hole: number; x:
 const MOVE_FRACTION = 1 / 5;
 const MIN_TOLERANCE = 0.5;
 
-/** The arena's playable holes now, numbered the way the board numbers them. */
-export async function boardHoles(deviceId: Types.ObjectId | string): Promise<BoardHole[]> {
-  const modules = await Module.find({ masterDeviceId: deviceId, isActive: { $ne: false } })
-    .select("hardwareId index holePositions")
-    .sort({ index: 1 })
-    .lean();
+type LayoutModule = {
+  hw?: string;
+  hardwareId?: string;
+  index: number;
+  isActive?: boolean;
+  holePositions?: { index: number; x: number; y: number }[];
+};
+
+/** The playable holes of a layout (active peg boards in index order), numbered the way the board numbers them. */
+export function holesOfLayout(modules: LayoutModule[]): BoardHole[] {
   const out: BoardHole[] = [];
-  for (const m of modules) {
+  for (const m of [...modules].filter((m) => m.isActive !== false).sort((a, b) => a.index - b.index)) {
     const positions = m.holePositions ?? [];
     if (!positions.length) continue;
     const xs = positions.map((h) => h.x);
@@ -45,10 +51,16 @@ export async function boardHoles(deviceId: Types.ObjectId | string): Promise<Boa
     const tol = Math.max(MIN_TOLERANCE, size * MOVE_FRACTION);
     for (const hole of sensorsOf(positions)) {
       const at = positions.find((h) => h.index === hole)!;
-      out.push({ g: out.length, hw: m.hardwareId, board: m.index, hole, x: at.x, y: at.y, tol });
+      out.push({ g: out.length, hw: String(m.hw ?? m.hardwareId ?? ""), board: m.index, hole, x: at.x, y: at.y, tol });
     }
   }
   return out;
+}
+
+/** The arena's playable holes now. */
+export async function boardHoles(deviceId: Types.ObjectId | string): Promise<BoardHole[]> {
+  const modules = await Module.find({ masterDeviceId: deviceId }).select("hardwareId index isActive holePositions").lean();
+  return holesOfLayout(modules as LayoutModule[]);
 }
 
 /** Anchors for the holes a route uses, from the arena's layout now (holes the arena doesn't have are skipped). */
@@ -63,9 +75,43 @@ export function anchorsFor(steps: unknown[], holes: BoardHole[]): HoleAnchor[] {
     });
 }
 
-/** Anchors a route to its arena's layout now (when it's created or its steps change). */
+/**
+ * The arena's layout now (peg boards by number and their holes, with their hardware ids): kept with a route so
+ * it's always drawn, edited and checked against the layout it was made on. Served without the hardware ids
+ * (layoutForPlayers).
+ */
+export async function layoutSnapshot(deviceId: Types.ObjectId | string) {
+  const modules = await getModulesForDevice(new Types.ObjectId(String(deviceId)));
+  return modules.map((m) => ({
+    _id: String(m._id),
+    hw: m.hardwareId,
+    index: m.index,
+    moduleType: m.moduleType,
+    isActive: m.isActive,
+    holePositions: (m.holePositions ?? []).map((h) => ({ index: h.index, x: h.x, y: h.y })),
+  }));
+}
+
+/** A kept layout as players may see it: no hardware ids. */
+export const layoutForPlayers = (layout: unknown[]) =>
+  layout.map((m) => {
+    const { hw: _hw, hardwareId: _id, ...rest } = m as Record<string, unknown>;
+    return rest;
+  });
+
+/** What a route keeps of its arena when it's created: the arena's layout now and its holes' anchors on it. */
 export async function anchorRoute(deviceId: Types.ObjectId | string, steps: unknown[]) {
-  return anchorsFor(steps, await boardHoles(deviceId));
+  const layout = await layoutSnapshot(deviceId);
+  return { anchors: anchorsFor(steps, holesOfLayout(layout)), layout };
+}
+
+/**
+ * New steps for a route that already has a layout: anchored on that layout (the one the creator sees in the
+ * editor), not the arena's layout now. The route stays tied to the layout it was made on.
+ */
+export async function reanchorRoute(route: { deviceId: unknown; layout?: unknown[] | null }, steps: unknown[]) {
+  if (!route.layout?.length) return anchorRoute(route.deviceId as Types.ObjectId, steps);
+  return { anchors: anchorsFor(steps, holesOfLayout(route.layout as LayoutModule[])), layout: route.layout };
 }
 
 export type Playability =
@@ -109,14 +155,14 @@ export async function routePlayability(
       return {
         playable: false,
         code: "ROUTE_LAYOUT_CHANGED",
-        reason: "A peg board this route uses has been removed, switched off or remapped, so it can't be played. Its creator can open it and save it again.",
+        reason: "The arena's layout has been updated since this route was made (a peg board it uses was removed, switched off or remapped), so it can't be played.",
       };
     }
     if (Math.hypot(now.x - a.x, now.y - a.y) > a.tol + 1e-6) {
       return {
         playable: false,
         code: "ROUTE_LAYOUT_CHANGED",
-        reason: `Peg board ${now.board} has moved since this route was made, so it can't be played. Its creator can open it and save it again.`,
+        reason: `The arena's layout has been updated since this route was made (peg board ${now.board} moved), so it can't be played.`,
       };
     }
     renumber.set(a.g, now.g);
@@ -137,9 +183,9 @@ export async function loadRouteForCheck(pathId: Types.ObjectId | string): Promis
   if (!route) return null;
   if (!route.anchors?.length && route.deviceId) {
     // Anchored to the layout as it is now: from here on, moving its peg boards is noticed.
-    const anchors = await anchorRoute(route.deviceId as Types.ObjectId, route.path ?? []);
+    const { anchors, layout } = await anchorRoute(route.deviceId as Types.ObjectId, route.path ?? []);
     if (anchors.length) {
-      await Path.updateOne({ _id: route._id, $or: [{ anchors: { $exists: false } }, { anchors: { $size: 0 } }] }, { $set: { anchors } });
+      await Path.updateOne({ _id: route._id, $or: [{ anchors: { $exists: false } }, { anchors: { $size: 0 } }] }, { $set: { anchors, layout } });
       route.anchors = anchors;
     }
   }
@@ -170,7 +216,8 @@ export async function playabilityOnOwnArenas(routeIds: (Types.ObjectId | string)
     if (!route.anchors?.length) {
       const anchors = anchorsFor(route.path ?? [], holes);
       if (anchors.length) {
-        await Path.updateOne({ _id: route._id, $or: [{ anchors: { $exists: false } }, { anchors: { $size: 0 } }] }, { $set: { anchors } });
+        const layout = await layoutSnapshot(key);
+        await Path.updateOne({ _id: route._id, $or: [{ anchors: { $exists: false } }, { anchors: { $size: 0 } }] }, { $set: { anchors, layout } });
         route.anchors = anchors;
       }
     }

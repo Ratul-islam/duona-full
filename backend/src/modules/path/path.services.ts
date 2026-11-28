@@ -2,7 +2,7 @@ import mongoose, { Types } from "mongoose"
 import { Path, effectiveGrade, holesNeeded } from "./path.model.js"
 import { Session } from "../session/sessions.model.js"
 import { AppError } from "../../utils/AppError.js"
-import { anchorRoute, playabilityOnOwnArenas } from "./routeLayout.service.js"
+import { anchorRoute, playabilityOnOwnArenas, reanchorRoute } from "./routeLayout.service.js"
 
 export type PathStep = [number, 0 | 1]
 
@@ -14,7 +14,7 @@ export const createPath = async (
   isPublic?: boolean,
   difficulty?: number
 ) => {
-  const anchors = await anchorRoute(deviceId, path)
+  const { anchors, layout } = await anchorRoute(deviceId, path)
   const created = await Path.create({
     userId,
     deviceId,
@@ -22,6 +22,7 @@ export const createPath = async (
     path,
     holeCount: holesNeeded(path),
     ...(anchors.length ? { anchors } : {}),
+    layout,
     isPublic,
     ...(isPublic ? { publishedAt: new Date() } : {}),
     ...(difficulty ? { difficulty, grade: effectiveGrade(difficulty) } : {}),
@@ -29,6 +30,7 @@ export const createPath = async (
   // Anchors stay on the server (they name the arena's hardware).
   const plain = created.toObject() as Record<string, unknown>
   delete plain.anchors
+  delete plain.layout
   return plain
 }
 
@@ -123,9 +125,9 @@ export const updatePathService = async (userId: string, pathId: string, ops: Upd
   const $set: Record<string, unknown> = { ...ops.$set };
   if (ops.$set?.path) {
     $set.holeCount = holesNeeded(ops.$set.path);
-    // New steps: anchored to the arena as it is now (so re-saving a route after the arena changed makes it playable again).
-    const route = await Path.findOne({ _id: pathId, userId }).select("deviceId").lean();
-    if (route?.deviceId) $set.anchors = await anchorRoute(route.deviceId, ops.$set.path);
+    // New steps: anchored on the layout the route was made on (the one the editor shows).
+    const route = await Path.findOne({ _id: pathId, userId }).select("deviceId +layout").lean<{ deviceId?: unknown; layout?: unknown[] }>();
+    if (route?.deviceId) Object.assign($set, await reanchorRoute(route as { deviceId: unknown; layout?: unknown[] }, ops.$set.path));
   }
 
   const filter: Record<string, unknown> = {

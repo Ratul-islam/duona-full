@@ -1955,7 +1955,7 @@ describe("routes and their arena's layout", () => {
     assert.deepEqual(lastPreset(mac).path, [[0, 0], [3, 1], [5, 0]]);
   });
 
-  test("swapping peg boards makes a route on them unplayable until its creator saves it again", async () => {
+  test("swapping peg boards makes a route on them unplayable; it keeps its layout, even when edited", async () => {
     const owner = await account("owner");
     const player = await account("user");
     const mac = await twoBoards(owner);
@@ -1965,22 +1965,33 @@ describe("routes and their arena's layout", () => {
 
     const listed = await myRoute(player, id);
     assert.equal(listed.playable, false);
-    assert.match(listed.unplayableReason, /moved/);
+    assert.match(listed.unplayableReason, /layout has been updated/);
+    // Still drawn on the layout it was made on: P1 on row 0, P2 on row 3.
+    const board = (await call("GET", `/path/${id}/board`, { token: player })).body.data;
+    assert.deepEqual(board.map((m: any) => m.holePositions[0].y), [0, 3]);
+    assert.equal(JSON.stringify(board).includes("hardwareId"), false);
     const details = await call("GET", `/path/${id}`, { token: player });
     assert.equal(details.body.data.path.playable, false);
     assert.equal(details.body.data.path.anchors, undefined);
+    assert.equal(details.body.data.path.layout, undefined);
 
     await call("POST", "/session/start", { token: player, body: { deviceId: mac } });
     const load = await call("POST", "/session/load-path", { token: player, body: { pathId: id } });
     assert.equal(load.status, 409);
     assert.equal(load.body.code, "ROUTE_LAYOUT_CHANGED");
 
-    // Saved again on the new layout: playable.
-    const resaved = await call("PATCH", "/path", { token: player, body: { pathId: id, path: [[0, 0], [8, 1], [3, 0]] } });
+    // Edited by its creator: still on the layout it was made on, so still not playable here.
+    const resaved = await call("PATCH", "/path", { token: player, body: { pathId: id, path: [[0, 0], [8, 1], [2, 0]] } });
     assert.equal(resaved.status, 200, JSON.stringify(resaved.body));
     assert.equal(resaved.body.data.anchors, undefined);
-    assert.equal((await myRoute(player, id)).playable, true);
-    assert.equal((await call("POST", "/session/load-path", { token: player, body: { pathId: id } })).status, 200);
+    assert.equal(resaved.body.data.layout, undefined);
+    assert.equal((await myRoute(player, id)).playable, false);
+    assert.deepEqual((await call("GET", `/path/${id}/board`, { token: player })).body.data.map((m: any) => m.holePositions[0].y), [0, 3]);
+    assert.equal((await call("POST", "/session/load-path", { token: player, body: { pathId: id } })).body.code, "ROUTE_LAYOUT_CHANGED");
+
+    // A route made on the new layout plays.
+    const fresh = await route(player, mac, [[0, 0], [8, 1]]);
+    assert.equal((await call("POST", "/session/load-path", { token: player, body: { pathId: fresh } })).status, 200);
   });
 
   test("a nudge is fine; moving a peg board more than a fifth of its size isn't", async () => {
@@ -2020,6 +2031,26 @@ describe("routes and their arena's layout", () => {
     assert.equal((await call("POST", "/session/load-path", { token: player, body: { pathId: id } })).status, 200);
     assert.deepEqual(lastPreset(mac).path, [[6, 0], [8, 1]]);
     assert.deepEqual((await call("GET", "/device/connected", { token: player })).body.data.path.path, [[6, 0], [8, 1]]);
+  });
+
+  test("a route is drawn on the layout it was made on, even after the arena is rearranged", async () => {
+    const owner = await account("owner");
+    const player = await account("user");
+    const mac = await twoBoards(owner);
+    const id = await route(player, mac, [[0, 0], [8, 1]]);
+    const before = (await call("GET", `/path/${id}/board`, { token: player })).body.data;
+
+    await arrange(owner, mac, [{ hardwareId: `${mac}-M1`, holePositions: row(6, 0, 3) }, { hardwareId: `${mac}-M2`, holePositions: row(6, 0, 0) }]);
+    await addModule(owner, mac, `${mac}-M3`, 4);
+
+    const board = await call("GET", `/path/${id}/board`, { token: player });
+    assert.equal(board.status, 200);
+    assert.deepEqual(board.body.data, before);
+    assert.equal(board.body.data.length, 2);
+    assert.equal(board.body.data[0].holePositions[0].y, 0, "P1 where it was");
+    assert.equal(JSON.stringify(board.body.data).includes(mac), false, "no hardware ids");
+    assert.equal((await myRoute(player, id)).playable, false);
+    assert.equal((await myRoute(player, id)).layout, undefined);
   });
 
   test("routes from before anchors are anchored on first check", async () => {

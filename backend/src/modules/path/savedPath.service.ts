@@ -85,7 +85,7 @@ export const savedPathService = {
           preserveNullAndEmptyArrays: true,
         },
       },
-      { $project: { "pathDoc.anchors": 0 } },
+      { $project: { "pathDoc.anchors": 0, "pathDoc.layout": 0 } },
     ];
 
     // 2. Search by name
