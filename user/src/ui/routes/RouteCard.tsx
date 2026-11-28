@@ -8,7 +8,7 @@ import { timeTiny } from "./helpers";
 import { useTheme, useThemedStyles, type ThemeColors } from "@/src/ui/theme/theme";
 import { fonts } from "@/src/ui/theme/fonts";
 import { Stars, VerifiedBadge } from "./Rating";
-import { difficultyColor, difficultyGradient, difficultyLabel } from "./Difficulty";
+import { difficultyColor, difficultyGradient, difficultyIcon, difficultyLabel } from "./Difficulty";
 
 type IconName = React.ComponentProps<typeof Ionicons>["name"];
 
@@ -48,6 +48,8 @@ export function RouteCard({
   const styles = useThemedStyles(makeStyles);
   // The connected board has too few holes for this route.
   const tooBig = !!device?.holeCount && item.holeCount > device.holeCount;
+  // Its arena's peg boards were moved or removed since it was made: it can't be played there as it is.
+  const layoutChanged = item.playable === false;
   const graded = difficultyColor(item.grade);
   // The tag's colour as a gradient: the level's colour into a deeper shade (accent for public routes without a
   // grade, grey for private ones).
@@ -66,7 +68,7 @@ export function RouteCard({
     <Pressable
       onPress={onPress}
       accessibilityRole="button"
-      accessibilityLabel={`${item.title || "Untitled route"}, ${item.steps} steps${item.grade ? `, ${difficultyLabel(item.grade)}` : ""}, ${item.isPublic ? "public" : "private"}`}
+      accessibilityLabel={`${item.title || "Untitled route"}, ${item.steps} steps${item.grade ? `, ${difficultyLabel(item.grade)}` : ""}, ${item.isPublic ? "public" : "private"}${layoutChanged ? ", arena layout changed, can't be played" : ""}`}
       style={({ pressed }) => [styles.card, pressed && styles.pressed]}
     >
       <View style={styles.body}>
@@ -88,6 +90,7 @@ export function RouteCard({
           <Text style={[styles.tagNumber, { color: tagInk }]}>{item.steps || 0}</Text>
           <Text style={[styles.tagUnit, { color: tagInk }]}>{item.steps === 1 ? "STEP" : "STEPS"}</Text>
           <View style={[styles.tagGrade, { borderColor: tagInk }]}>
+            {item.grade ? <Ionicons name={difficultyIcon(item.grade)!} size={10} color={tagInk} /> : null}
             <Text style={[styles.tagGradeText, { color: tagInk }]} numberOfLines={1}>
               {item.grade ? difficultyLabel(item.grade).toUpperCase() : "UNGRADED"}
             </Text>
@@ -138,6 +141,12 @@ export function RouteCard({
               <Text style={styles.rankNone}>{item.isPublic ? "NOT RATED YET" : "UNRANKED"}</Text>
             )}
             {item.verified ? <VerifiedBadge compact /> : null}
+            {layoutChanged ? (
+              <View style={[styles.status, { backgroundColor: colors.dangerSoft }]}>
+                <Ionicons name="git-compare-outline" size={10} color={colors.danger} />
+                <Text style={[styles.statusText, { color: colors.danger }]}>LAYOUT CHANGED</Text>
+              </View>
+            ) : null}
             {tooBig ? (
               <View style={[styles.status, { backgroundColor: colors.warningSoft }]}>
                 <Text style={[styles.statusText, { color: colors.warning }]}>NEEDS {item.holeCount} HOLES</Text>
@@ -197,8 +206,8 @@ const makeStyles = (c: ThemeColors) =>
     // paddingRight: room for the italic face's last digit (Android clips it otherwise).
     tagNumber: { fontFamily: fonts.display, fontSize: 30, lineHeight: 32, paddingRight: 3 },
     tagUnit: { fontFamily: fonts.condensedBold, fontSize: 10, letterSpacing: 1.2, opacity: 0.75 },
-    tagGrade: { marginTop: 6, borderWidth: 1.2, borderRadius: 4, paddingHorizontal: 4, paddingVertical: 1, maxWidth: "100%" },
-    tagGradeText: { fontFamily: fonts.condensedBold, fontSize: 9, letterSpacing: 0.8 },
+    tagGrade: { flexDirection: "row", alignItems: "center", gap: 2, marginTop: 6, borderWidth: 1.2, borderRadius: 4, paddingHorizontal: 4, paddingVertical: 1, maxWidth: "100%" },
+    tagGradeText: { flexShrink: 1, fontFamily: fonts.condensedBold, fontSize: 9, letterSpacing: 0.8 },
 
     main: { flex: 1, justifyContent: "center", gap: 7, paddingVertical: 2, paddingRight: 4 },
     titleRow: { flexDirection: "row", alignItems: "center", gap: 8 },

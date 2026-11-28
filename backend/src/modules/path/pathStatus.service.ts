@@ -74,6 +74,8 @@ export const getPathLeaderboard = async ({
     {
       $unwind: "$path",
     },
+    // Never sent to the apps (they name the arena's hardware).
+    { $project: { "path.anchors": 0 } },
     {
       $match: {
         "path.isPublic": true,

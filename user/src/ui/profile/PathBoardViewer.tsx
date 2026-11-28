@@ -50,6 +50,8 @@ export interface PathBoardViewerProps {
   onUpload?: ActionFn;
   uploadLabel?: string;
   uploadBusy?: boolean;
+  /** A warning above the board (e.g. the arena's layout changed since the route was made). */
+  notice?: string;
   canToggleLeaderboard?: boolean;
   isPublic?: boolean;
   onToggleLeaderboard?: ActionFn;
@@ -79,6 +81,7 @@ export function PathBoardViewer({
   onUpload,
   uploadLabel = "Send to arena",
   uploadBusy = false,
+  notice,
   canToggleLeaderboard = false,
   isPublic = false,
   onToggleLeaderboard,
@@ -298,6 +301,15 @@ export function PathBoardViewer({
             {/* Only the middle scrolls. */}
             <ScrollView style={s.scroll} contentContainerStyle={s.content} showsVerticalScrollIndicator={false} bounces={false}>
               <ViewerToast toast={activeToast} />
+              {notice ? (
+                <View style={[s.notice, { backgroundColor: colors.dangerSoft, borderColor: colors.danger }]} accessibilityRole="alert">
+                  <Ionicons name="git-compare-outline" size={18} color={colors.danger} />
+                  <View style={s.noticeText}>
+                    <Text style={[s.noticeTitle, { color: colors.danger }]}>ARENA LAYOUT CHANGED</Text>
+                    <Text style={[s.noticeBody, { color: colors.text }]}>{notice}</Text>
+                  </View>
+                </View>
+              ) : null}
 
               {wide ? (
                 <View style={s.wideRow}>
@@ -388,6 +400,10 @@ export function PathBoardViewer({
 
 const makeStyles = (c: ThemeColors) =>
   StyleSheet.create({
+    notice: { flexDirection: "row", alignItems: "flex-start", gap: 10, padding: 12, borderRadius: 14, borderWidth: 1, marginBottom: 12 },
+    noticeText: { flex: 1, gap: 2 },
+    noticeTitle: { fontFamily: fonts.condensedBold, fontSize: 12, letterSpacing: 1 },
+    noticeBody: { fontFamily: fonts.regular, fontSize: 13, lineHeight: 18 },
     root: { flex: 1 },
     fullHeader: { flexDirection: "row", alignItems: "center", gap: 12, paddingHorizontal: 20, paddingBottom: 12 },
     backdrop: {

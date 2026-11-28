@@ -9,7 +9,7 @@ import { Chip, RankRow, Segmented } from "@/src/ui/leaderboard/components";
 import { fetchRoutes, playedAgo, routeIdOf, routeNameOf, type RouteLeaderboardItem } from "@/src/ui/leaderboard/data";
 import { useTheme } from "@/src/ui/theme/theme";
 import { fonts } from "@/src/ui/theme/fonts";
-import { DIFFICULTY_LEVELS, DIFFICULTY_VALUES, difficultyColor, difficultyLabel } from "@/src/ui/routes/Difficulty";
+import { DIFFICULTY_LEVELS, DIFFICULTY_VALUES, DifficultyIcon, difficultyColor, difficultyLabel } from "@/src/ui/routes/Difficulty";
 
 const LIMIT = 25;
 type Scope = "all" | "fits";
@@ -152,7 +152,7 @@ export default function LeaderboardScreen() {
                     accessibilityLabel={n ? `${DIFFICULTY_LEVELS[n]} routes` : "All difficulties"}
                     style={[s.grade, { borderColor: on ? tint : colors.border, backgroundColor: on ? colors.surfaceAlt : colors.surface }]}
                   >
-                    {n ? <View style={[s.gradeDot, { backgroundColor: tint }]} /> : null}
+                    {n ? <DifficultyIcon grade={n} size={20} muted={grade !== null && !on} /> : null}
                     <AppText style={[s.gradeText, { color: on ? colors.text : colors.textMuted }]}>{n ? DIFFICULTY_LEVELS[n] : "Any level"}</AppText>
                   </Pressable>
                 );
@@ -242,7 +242,6 @@ const s = StyleSheet.create({
   chips: { flexDirection: "row", flexWrap: "wrap", gap: 8 },
   grades: { gap: 8 },
   grade: { flexDirection: "row", alignItems: "center", gap: 6, paddingHorizontal: 12, paddingVertical: 7, borderRadius: 999, borderWidth: 1.5 },
-  gradeDot: { width: 8, height: 8, borderRadius: 4 },
   gradeText: { fontFamily: fonts.bold, fontSize: 12 },
   rowWrap: { borderLeftWidth: 1, borderRightWidth: 1, overflow: "hidden" },
   rowFirst: { borderTopWidth: 1, borderTopLeftRadius: 20, borderTopRightRadius: 20 },

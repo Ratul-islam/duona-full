@@ -1912,3 +1912,142 @@ describe("NextPeg feedback: boards, routes and profiles", () => {
     }
   });
 });
+
+describe("routes and their arena's layout", () => {
+  /** Places a peg board's holes in a row (hole n at x0 + n, y). */
+  const row = (holes: number, x0: number, y: number) => Array.from({ length: holes }, (_, index) => ({ index, x: x0 + index, y }));
+  const arrange = (owner: string, mac: string, modules: { hardwareId: string; holePositions: object[] }[]) =>
+    call("PUT", `/device/${mac}/modules/arrangement`, { token: owner, body: { modules } });
+
+  async function route(player: string, mac: string, path: number[][]) {
+    const res = await whileConnected(player, mac, () => call("POST", "/path", { token: player, body: { name: "Layout", path, macAddress: mac, isPublic: true } }));
+    assert.equal(res.status, 201, JSON.stringify(res.body));
+    assert.equal(res.body.data.anchors, undefined, "anchors stay on the server");
+    return String(res.body.data._id);
+  }
+
+  /** Two peg boards of 6 holes, P1 on row 0 and P2 on row 3. */
+  async function twoBoards(owner: string) {
+    const mac = await registerBoard(owner);
+    await addModule(owner, mac, `${mac}-M1`, 6);
+    await addModule(owner, mac, `${mac}-M2`, 6);
+    assert.equal((await arrange(owner, mac, [{ hardwareId: `${mac}-M1`, holePositions: row(6, 0, 0) }, { hardwareId: `${mac}-M2`, holePositions: row(6, 0, 3) }])).status, 200);
+    return mac;
+  }
+
+  const lastPreset = (mac: string) => [...published].reverse().find((p) => p.topic === `devices/${mac}/cmd` && p.msg.type === "preset")?.msg;
+  const myRoute = async (player: string, id: string) => ((await call("GET", "/path", { token: player })).body.data.list as any[]).find((r) => r._id === id);
+
+  test("adding a peg board keeps a route playable, as saved", async () => {
+    const owner = await account("owner");
+    const player = await account("user");
+    const mac = await boardWithHoles(owner);
+    const id = await route(player, mac, [[0, 0], [3, 1], [5, 0]]);
+
+    await addModule(owner, mac, `${mac}-M2`, 6);
+    await arrange(owner, mac, [{ hardwareId: `${mac}-M2`, holePositions: row(6, 0, 4) }]);
+
+    const listed = await myRoute(player, id);
+    assert.equal(listed.playable, true);
+    assert.equal(listed.anchors, undefined);
+    await call("POST", "/session/start", { token: player, body: { deviceId: mac } });
+    assert.equal((await call("POST", "/session/load-path", { token: player, body: { pathId: id } })).status, 200);
+    assert.deepEqual(lastPreset(mac).path, [[0, 0], [3, 1], [5, 0]]);
+  });
+
+  test("swapping peg boards makes a route on them unplayable until its creator saves it again", async () => {
+    const owner = await account("owner");
+    const player = await account("user");
+    const mac = await twoBoards(owner);
+    const id = await route(player, mac, [[0, 0], [8, 1], [3, 0]]);
+
+    await arrange(owner, mac, [{ hardwareId: `${mac}-M1`, holePositions: row(6, 0, 3) }, { hardwareId: `${mac}-M2`, holePositions: row(6, 0, 0) }]);
+
+    const listed = await myRoute(player, id);
+    assert.equal(listed.playable, false);
+    assert.match(listed.unplayableReason, /moved/);
+    const details = await call("GET", `/path/${id}`, { token: player });
+    assert.equal(details.body.data.path.playable, false);
+    assert.equal(details.body.data.path.anchors, undefined);
+
+    await call("POST", "/session/start", { token: player, body: { deviceId: mac } });
+    const load = await call("POST", "/session/load-path", { token: player, body: { pathId: id } });
+    assert.equal(load.status, 409);
+    assert.equal(load.body.code, "ROUTE_LAYOUT_CHANGED");
+
+    // Saved again on the new layout: playable.
+    const resaved = await call("PATCH", "/path", { token: player, body: { pathId: id, path: [[0, 0], [8, 1], [3, 0]] } });
+    assert.equal(resaved.status, 200, JSON.stringify(resaved.body));
+    assert.equal(resaved.body.data.anchors, undefined);
+    assert.equal((await myRoute(player, id)).playable, true);
+    assert.equal((await call("POST", "/session/load-path", { token: player, body: { pathId: id } })).status, 200);
+  });
+
+  test("a nudge is fine; moving a peg board more than a fifth of its size isn't", async () => {
+    const owner = await account("owner");
+    const player = await account("user");
+    const mac = await twoBoards(owner);
+    const id = await route(player, mac, [[1, 0], [7, 1]]);
+    await call("POST", "/session/start", { token: player, body: { deviceId: mac } });
+    assert.equal((await call("POST", "/session/load-path", { token: player, body: { pathId: id } })).status, 200);
+
+    // P2 is 5 cells across: it may move up to 1 cell.
+    await arrange(owner, mac, [{ hardwareId: `${mac}-M2`, holePositions: row(6, 0.6, 3.5) }]);
+    assert.equal((await call("POST", "/session/load-path", { token: player, body: { pathId: id } })).status, 200);
+
+    await arrange(owner, mac, [{ hardwareId: `${mac}-M2`, holePositions: row(6, 1.5, 3) }]);
+    const start = await call("POST", "/session/start-game", { token: player });
+    assert.equal(start.status, 409);
+    assert.equal(start.body.code, "ROUTE_LAYOUT_CHANGED");
+    assert.equal((await myRoute(player, id)).playable, false);
+  });
+
+  test("when the arena's numbering shifts, the board gets the route's holes by their new numbers", async () => {
+    const owner = await account("owner");
+    const player = await account("user");
+    const mac = await registerBoard(owner);
+    await addModule(owner, mac, `${mac}-M1`, 3);
+    await addModule(owner, mac, `${mac}-M2`, 3);
+    await arrange(owner, mac, [{ hardwareId: `${mac}-M2`, holePositions: row(3, 0, 3) }]);
+    // P2's holes 0 and 2.
+    const id = await route(player, mac, [[3, 0], [5, 1]]);
+
+    // P1 gets three more holes mapped: P2's holes are now 6..8.
+    await call("PUT", `/device/${mac}/modules/${mac}-M1/holes/positions`, { token: owner, body: { holePositions: row(6, 0, 0) } });
+
+    assert.equal((await myRoute(player, id)).playable, true);
+    await call("POST", "/session/start", { token: player, body: { deviceId: mac } });
+    assert.equal((await call("POST", "/session/load-path", { token: player, body: { pathId: id } })).status, 200);
+    assert.deepEqual(lastPreset(mac).path, [[6, 0], [8, 1]]);
+    assert.deepEqual((await call("GET", "/device/connected", { token: player })).body.data.path.path, [[6, 0], [8, 1]]);
+  });
+
+  test("routes from before anchors are anchored on first check", async () => {
+    const owner = await account("owner");
+    const player = await account("user");
+    const mac = await twoBoards(owner);
+    const id = await route(player, mac, [[0, 0], [8, 1]]);
+    const { Path } = await import("../src/modules/path/path.model.js");
+    await Path.updateOne({ _id: id }, { $unset: { anchors: 1 } });
+
+    assert.equal((await myRoute(player, id)).playable, true);
+    const stored = await Path.findById(id).select("+anchors").lean<any>();
+    assert.equal(stored.anchors.length, 2);
+    await arrange(owner, mac, [{ hardwareId: `${mac}-M1`, holePositions: row(6, 0, 3) }, { hardwareId: `${mac}-M2`, holePositions: row(6, 0, 0) }]);
+    assert.equal((await myRoute(player, id)).playable, false);
+  });
+
+  test("leaderboards and saved routes never carry anchors", async () => {
+    const owner = await account("owner");
+    const player = await account("user");
+    const fan = await account("user");
+    const mac = await twoBoards(owner);
+    const id = await route(player, mac, [[0, 0], [8, 1]]);
+    assert.equal((await call("POST", "/path/saved", { token: fan, body: { pathId: id } })).status < 300, true);
+    const saved = await call("GET", "/path/saved", { token: fan });
+    const row0 = (saved.body.data.list ?? saved.body.data.data ?? saved.body.data).find?.((r: any) => r.pathId === id);
+    assert.ok(row0, JSON.stringify(saved.body));
+    assert.equal(row0.playable, true);
+    assert.equal(JSON.stringify(saved.body).includes("anchors"), false);
+  });
+});

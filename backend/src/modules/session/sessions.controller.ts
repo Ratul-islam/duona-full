@@ -26,6 +26,7 @@ import {
   startSession,
 } from "./sessions.services.js";
 import { getModulesForDevice, requireModulesOnline, sensorsOf } from "../device/devices.service.js";
+import { stepsForArena } from "../path/routeLayout.service.js";
 
 // Errors are thrown as AppError and formatted by the global error handler.
 // Game commands never take a board from the request: they act on the caller's own live session.
@@ -68,8 +69,10 @@ export async function loadPath(request: FastifyRequest<LoadPathRoute>, reply: Fa
   requireBoardOnline(session.deviceId);
   requireModulesOnline(session.deviceId);
   requireRouteFits(path as any, session.deviceId);
+  // On its own arena: its peg boards must still be where they were (steps renumbered if boards were added).
+  const steps = await stepsForArena(path._id, session.deviceId._id);
 
-  sendGameCommand(session.deviceId.macAddress, session._id, presetCommand(path as any));
+  sendGameCommand(session.deviceId.macAddress, session._id, presetCommand({ name: path.name, path: steps }));
 
   await Session.updateOne({ _id: session._id, isActive: true }, { $set: { pathId: path._id, status: "preset_loaded" } });
   await broadcastSessionToPlayer(session._id);
@@ -84,7 +87,10 @@ export async function startGame(request: FastifyRequest, reply: FastifyReply) {
   // The owner may have switched off or remapped a module since the route was loaded.
   if (session.pathId) {
     const path = await Path.findById(session.pathId._id).select("path holeCount").lean();
-    if (path) requireRouteFits(path as any, session.deviceId);
+    if (path) {
+      requireRouteFits(path as any, session.deviceId);
+      await stepsForArena(path._id, session.deviceId._id);
+    }
   }
   sendGameCommand(session.deviceId.macAddress, session._id, { type: "start_game" });
   return sendSuccess(reply, { message: "start game" });

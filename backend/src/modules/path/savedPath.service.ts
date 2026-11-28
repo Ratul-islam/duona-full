@@ -2,6 +2,7 @@ import { Types } from "mongoose";
 import { SavedPath } from "./savedPath.model.js";
 import { Path } from "./path.model.js";
 import { AppError } from "../../utils/AppError.js";
+import { playabilityOnOwnArenas } from "./routeLayout.service.js";
 
 function toObjectId(id: string) {
   if (!Types.ObjectId.isValid(id)) throw new AppError("Invalid id", 400, "VALIDATION_ERROR");
@@ -84,6 +85,7 @@ export const savedPathService = {
           preserveNullAndEmptyArrays: true,
         },
       },
+      { $project: { "pathDoc.anchors": 0 } },
     ];
 
     // 2. Search by name
@@ -110,6 +112,9 @@ export const savedPathService = {
 
     const total = totalResult.length > 0 ? totalResult[0].total : 0;
 
+    // Whether each route still lines up with its arena (peg boards moved or removed since it was made).
+    const playability = await playabilityOnOwnArenas(rows.filter((r: any) => r.pathDoc).map((r: any) => r.pathId));
+
     // 5. Map the Data to your DTO
     const data = rows.map((r: any) => {
       const live = r.pathDoc;
@@ -135,7 +140,11 @@ export const savedPathService = {
         verified: !!live?.verified,
         grade: live?.grade ?? live?.difficulty ?? null,
 
+        // The arena it was made on (whether it's playable is about that arena).
+        deviceId: live?.deviceId ? String(live.deviceId) : null,
         originDeleted: !live,
+        playable: live ? (playability.get(String(r.pathId))?.playable ?? true) : null,
+        unplayableReason: live ? (playability.get(String(r.pathId))?.reason ?? null) : null,
         createdAt: String(r.createdAt ?? ""),
         updatedAt: String(r.updatedAt ?? ""),
       };

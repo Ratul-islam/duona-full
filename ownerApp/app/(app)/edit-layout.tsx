@@ -499,11 +499,13 @@ export default function EditLayoutScreen() {
     return true;
   };
 
-  const removeLast = () => {
-    if (lastIndex < 0) return;
+  /** Removes the selected hole (any of them: the next tap on the grid puts that hole number back). */
+  const removeSelected = () => {
+    if (selected === null) return;
     haptics.light();
-    commit(holes.filter((h) => h.index !== lastIndex));
-    if (selected === lastIndex) setSelected(null);
+    commit(holes.filter((h) => h.index !== selected));
+    flash(`Hole ${selected + 1} removed. Tap a square to place it again.`);
+    setSelected(null);
   };
 
   const applyPreset = (picked: BoardPreset, angle?: number) => {
@@ -555,7 +557,7 @@ export default function EditLayoutScreen() {
   const showHelp = () =>
     showAlert(
       "Mapping holes",
-      "Pick one of the default layouts (Layouts button) to place all 12 holes at once, or map them yourself:\n\nTap an empty square to place the next hole.\n\nTap a hole to blink its LED on the arena, so you can check it's in the right spot.\n\nDrag a hole to move it. Drop it on another hole to swap them.\n\nPinch to zoom, and drag the grid to look around."
+      "Pick one of the default layouts (Layouts button) to place all 12 holes at once, or map them yourself:\n\nTap an empty square to place the next hole.\n\nTap a hole to blink its LED on the arena, so you can check it's in the right spot.\n\nDrag a hole to move it. Drop it on another hole to swap them.\n\nTo remove a hole, tap it, then tap the bin.\n\nPinch to zoom, and drag the grid to look around."
     );
 
   const onMenu = (id: string) => {
@@ -607,7 +609,6 @@ export default function EditLayoutScreen() {
     );
   }
 
-  const isLast = selected !== null && selected === lastIndex;
   const toastLook = toast
     ? { danger: { bg: colors.danger, fg: colors.onDanger }, success: { bg: colors.accent, fg: colors.onAccent }, info: { bg: colors.text, fg: colors.bg } }[toast.tone]
     : null;
@@ -696,7 +697,7 @@ export default function EditLayoutScreen() {
                   </AppText>
                 </View>
               </View>
-              {isLast ? <ToolButton icon="trash" label="Remove hole" onPress={removeLast} tone="danger" /> : null}
+              <ToolButton icon="trash" label={`Remove hole ${selected + 1}`} onPress={removeSelected} tone="danger" />
               <ToolButton icon="close" label="Deselect" onPress={() => setSelected(null)} />
             </>
           ) : (

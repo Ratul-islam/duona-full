@@ -20,7 +20,7 @@ import type {
 import { wsAdd, wsRemove, wsBroadcastToUser } from '../ws/ws.hub.js';
 import { deviceId, hardwareId, holeIndex, slaveIdx } from '../../utils/schemas.js';
 import { getDevicesByOwner, MAX_PEG_PADDING, MAX_PEG_THRESHOLD, MIN_PEG_PADDING, MIN_PEG_THRESHOLD } from './devices.service.js';
-import { findActiveSession, toLiveStatus } from '../session/sessions.services.js';
+import { findActiveSession, liveStatus } from '../session/sessions.services.js';
 
 const params = (properties: Record<string, unknown>) => ({
   type: 'object',
@@ -335,7 +335,7 @@ export default async function deviceRoutes(app: FastifyInstance) {
           socket.send(JSON.stringify({ type: "devices_snapshot", data: await getDevicesByOwner(user.id), ts: Date.now() }));
         } else {
           const session = await findActiveSession(user.id);
-          const data = session?.deviceId ? toLiveStatus(session.toObject() as any) : null;
+          const data = session?.deviceId ? await liveStatus(session.toObject() as any) : null;
           socket.send(JSON.stringify({ type: "device_snapshot", data, ts: Date.now() }));
         }
       } catch (err) {

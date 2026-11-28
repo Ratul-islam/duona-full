@@ -29,6 +29,20 @@ const pathSchema = new mongoose.Schema(
     communityDifficulty: { type: Number, default: 0 },
     difficultyVotes: { type: Number, default: 0 },
     grade: { type: Number, min: 1, max: 5, index: true },
+
+    // Where each hole the route uses physically was when it was saved (routeLayout.service.ts): which peg board
+    // (hardware id), which hole on it, its position and how far it may move. Checked before it's played on its
+    // arena. Never sent to the apps.
+    anchors: {
+      type: [
+        new mongoose.Schema(
+          { g: Number, hw: String, hole: Number, x: Number, y: Number, tol: Number },
+          { _id: false }
+        ),
+      ],
+      default: undefined,
+      select: false,
+    },
   },
   { timestamps: true }
 );

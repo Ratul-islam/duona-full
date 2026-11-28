@@ -12,7 +12,7 @@ import {
   findActiveSession,
   requireBoardOnline,
   sendBoardCommand,
-  toLiveStatus,
+  liveStatus,
 } from "../session/sessions.services.js";
 import {
   addModuleToDevice,
@@ -521,5 +521,5 @@ export async function getPlayedBoards(request: FastifyRequest, reply: FastifyRep
 export async function getConnectedDevice(request: FastifyRequest, reply: FastifyReply) {
   const session = await findActiveSession(request.user.id);
   if (!session?.deviceId) return sendSuccess(reply, { data: null, message: "Not connected" });
-  return sendSuccess(reply, { data: toLiveStatus(session.toObject() as any) });
+  return sendSuccess(reply, { data: await liveStatus(session.toObject() as any) });
 }

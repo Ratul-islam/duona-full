@@ -6,6 +6,7 @@ import { requireModulesOnline, verifyDeviceSecret } from "../device/devices.serv
 import { publishToDevice } from "../mqtt/mqttClient.js";
 import { Path, holesNeeded } from "../path/path.model.js";
 import { countSessionTowardLeaderboard } from "../path/pathStatus.service.js";
+import { stepsForArenaOrNull } from "../path/routeLayout.service.js";
 import { UserModel } from "../user/user.model.js";
 import { wsBroadcastToUser } from "../ws/ws.hub.js";
 import { isCoachOf } from "../coach/coach.service.js";
@@ -106,6 +107,20 @@ export function toLiveStatus(session: SessionWithDevice) {
   };
 }
 
+/**
+ * toLiveStatus, with the loaded route's steps in the board's numbering now (peg boards may have been added or
+ * renumbered since the route was made), so the app draws it where the board lights it.
+ */
+export async function liveStatus(session: SessionWithDevice) {
+  const status = toLiveStatus(session);
+  const route = status.path as { _id?: Types.ObjectId; path?: unknown[] } | null | undefined;
+  if (route?._id && Array.isArray(route.path)) {
+    const steps = await stepsForArenaOrNull(route._id, status.deviceId);
+    if (steps) status.path = { ...route, path: steps } as any;
+  }
+  return status;
+}
+
 /** Pushes the session's latest state to its player's open sockets. */
 export async function broadcastSessionToPlayer(sessionId: Types.ObjectId | string) {
   const session = await Session.findById(sessionId)
@@ -115,7 +130,7 @@ export async function broadcastSessionToPlayer(sessionId: Types.ObjectId | strin
     .lean<SessionWithDevice>();
   if (!session?.deviceId) return;
 
-  wsBroadcastToUser(String(session.userId), { type: "device_update", data: toLiveStatus(session), ts: Date.now() });
+  wsBroadcastToUser(String(session.userId), { type: "device_update", data: await liveStatus(session), ts: Date.now() });
 }
 
 // ---------- Lifecycle ----------
@@ -202,7 +217,9 @@ export async function reconcileBoardSession(device: Pick<DeviceDoc, "_id" | "mac
   publishToDevice(device.macAddress, { type: "start_session", session_id: liveId, ts: Date.now() });
   if (live.pathId) {
     const path = await Path.findById(live.pathId).lean();
-    if (path) publishToDevice(device.macAddress, { ...presetCommand(path), session_id: liveId, ts: Date.now() });
+    // Its arena changed under it (peg boards moved or removed): the board isn't given it.
+    const steps = path ? await stepsForArenaOrNull(path._id, device._id) : null;
+    if (path && steps) publishToDevice(device.macAddress, { ...presetCommand({ ...path, path: steps }), session_id: liveId, ts: Date.now() });
   }
 }
 
@@ -302,6 +319,9 @@ export async function continueAsCoach(endedId: Types.ObjectId | string) {
 
   let path = ended.pathId ? await Path.findById(ended.pathId).lean() : null;
   if (path && routeHoles(path as any) > (device.holeCount ?? 0)) path = null;
+  // Its arena changed under it (peg boards moved or removed): stay connected without it.
+  const steps = path ? await stepsForArenaOrNull(path._id, device._id) : null;
+  if (!steps) path = null;
 
   let session: SessionDoc;
   try {
@@ -321,7 +341,7 @@ export async function continueAsCoach(endedId: Types.ObjectId | string) {
 
   // The board answers start_session with session_ack and the route with preset_loaded; nothing waits for them.
   publishToDevice(device.macAddress, { type: "start_session", session_id: String(session._id), ts: Date.now() });
-  if (path) publishToDevice(device.macAddress, { ...presetCommand(path as any), session_id: String(session._id), ts: Date.now() });
+  if (path && steps) publishToDevice(device.macAddress, { ...presetCommand({ ...(path as any), path: steps }), session_id: String(session._id), ts: Date.now() });
   await broadcastSessionToPlayer(session._id);
   return session;
 }

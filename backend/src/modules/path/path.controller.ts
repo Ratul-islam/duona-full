@@ -8,6 +8,7 @@ import { Device } from "../device/devices.model.js";
 import { Session } from "../session/sessions.model.js";
 import { ratePath, ratingFor, ratingSummary, unratePath } from "./pathRating.service.js";
 import { getCreatorHistory, getMyPrivateProgress, getPathHistory } from "./pathHistory.service.js";
+import { playabilityOnOwnArenas } from "./routeLayout.service.js";
 
 // Errors are thrown as AppError and formatted by the global error handler.
 
@@ -62,19 +63,27 @@ export const getPathDetails = async (request: FastifyRequest<PathDetailsRoute>, 
   if (!path.isPublic && !isMine) throw pathNotFound();
 
   // The board's MAC only for a board the author has played on (a board found in the search stays anonymous).
-  const [matches, total, device, rating] = await Promise.all([
+  const [matches, total, device, rating, playability] = await Promise.all([
     getSessionsByPathPaginated(path._id, { skip, limit }),
     countSessionsByPath(path._id),
     isMine && (await Session.exists({ deviceId: path.deviceId, userId }))
       ? Device.findById(path.deviceId).select("macAddress").lean()
       : null,
     ratingFor(path as any, userId),
+    // Whether it still lines up with its arena (peg boards moved or removed since it was made).
+    playabilityOnOwnArenas([path._id]),
   ]);
+  const playable = playability.get(String(path._id));
 
   const totalPages = Math.ceil(total / limit);
   return sendSuccess(reply, {
     data: {
-      path: { ...path.toObject(), ...(isMine ? { macAddress: device?.macAddress } : {}) },
+      path: {
+        ...path.toObject(),
+        ...(isMine ? { macAddress: device?.macAddress } : {}),
+        playable: playable?.playable ?? true,
+        unplayableReason: playable?.reason ?? null,
+      },
       rating: { ...ratingSummary(path), ...rating, isMine },
       matches,
       meta: { page, limit, total, totalPages, hasNext: page < totalPages, hasPrev: page > 1 },

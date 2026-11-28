@@ -179,6 +179,10 @@ export default function MyRoutesScreen() {
       grade: typeof p?.grade === "number" ? p.grade : typeof p?.difficulty === "number" ? p.difficulty : null,
       owned: tab === "All",
       macAddress: harvestedMac, // <-- Attached secretly to model
+      arenaId: typeof devObj === "object" ? (devObj?._id ?? undefined) : (devObj || raw?.deviceId || undefined),
+      // False once its arena's peg boards were moved or removed (checked by the server against the arena now).
+      playable: (raw?.playable ?? p?.playable) === false ? false : undefined,
+      unplayableReason: raw?.unplayableReason ?? p?.unplayableReason ?? null,
     } as any;
   };
 
@@ -258,6 +262,15 @@ export default function MyRoutesScreen() {
   /** A route the connected board has too few holes for. */
   const tooBigForBoard = (route: RouteCardModel | null) =>
     !!route && !!deviceConnected?.holeCount && route.holeCount > deviceConnected.holeCount;
+
+  /**
+   * A route whose arena changed under it (peg boards moved or removed), when that's the arena you'd play it on.
+   * On another arena only the hole count matters.
+   */
+  const layoutBlocked = (route: RouteCardModel | null) =>
+    !!route &&
+    route.playable === false &&
+    (!route.arenaId || !deviceConnected?.deviceId || String(route.arenaId) === String(deviceConnected.deviceId));
 
   useEffect(() => {
     // eslint-disable-next-line react-hooks/set-state-in-effect -- loads data on mount; the state updates follow the request
@@ -353,6 +366,9 @@ export default function MyRoutesScreen() {
     if (!isDeviceConnected) throw new Error("Pair a device session to upload.");
     if (!isOnlineMode) throw new Error("Hardware is in manual mode.");
     
+    if (layoutBlocked(selected)) {
+      throw new Error(selected.unplayableReason || "The arena's peg boards have moved since this route was made, so it can't be played.");
+    }
     if (tooBigForBoard(selected)) {
       throw new Error(`This route needs ${selected.holeCount} holes; the connected arena has ${deviceConnected.holeCount}.`);
     }
@@ -676,9 +692,16 @@ export default function MyRoutesScreen() {
           onClose={() => setSelected(null)}
           
           /* UPLOAD GATE: Strictly blocked if user is disconnected or manual */
-          canUpload={isDeviceConnected && isOnlineMode && !tooBigForBoard(selected)}
+          canUpload={isDeviceConnected && isOnlineMode && !tooBigForBoard(selected) && !layoutBlocked(selected)}
           onUpload={onUpload}
-          uploadLabel={tooBigForBoard(selected) ? `Needs ${selected?.holeCount} holes` : uploadLabel}
+          uploadLabel={
+            layoutBlocked(selected)
+              ? "Arena layout changed"
+              : tooBigForBoard(selected)
+                ? `Needs ${selected?.holeCount} holes`
+                : uploadLabel
+          }
+          notice={layoutBlocked(selected) ? selected?.unplayableReason || "The arena's peg boards have moved since this route was made." : undefined}
           
           canToggleLeaderboard={!!selected?.owned}
           isPublic={!!selected?.isPublic}

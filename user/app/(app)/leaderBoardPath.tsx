@@ -43,6 +43,8 @@ type PathModel = {
   path: PathStep[];
   isPublic?: boolean;
   holeCount?: number;
+  /** False when its arena's peg boards were moved or removed since it was made. */
+  playable?: boolean;
   savesCount?: number;
   createdAt?: string;
   updatedAt?: string;
@@ -310,6 +312,7 @@ export default function PathDetailsScreen() {
           <Chip icon="bookmark" label={`${path.savesCount ?? 0} ${path.savesCount === 1 ? "save" : "saves"}`} tone={isSaved ? "accent" : undefined} />
           <Chip icon="footsteps" label={`${path.path?.length ?? 0} steps`} />
           {path.holeCount ? <Chip icon="grid" label={`Needs ${path.holeCount} holes`} /> : null}
+          {path.playable === false ? <Chip icon="git-compare-outline" tone="warning" label="Arena layout changed" /> : null}
         </View>
 
         <View style={s.actions}>

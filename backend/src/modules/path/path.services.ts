@@ -2,6 +2,7 @@ import mongoose, { Types } from "mongoose"
 import { Path, effectiveGrade, holesNeeded } from "./path.model.js"
 import { Session } from "../session/sessions.model.js"
 import { AppError } from "../../utils/AppError.js"
+import { anchorRoute, playabilityOnOwnArenas } from "./routeLayout.service.js"
 
 export type PathStep = [number, 0 | 1]
 
@@ -13,16 +14,22 @@ export const createPath = async (
   isPublic?: boolean,
   difficulty?: number
 ) => {
-  return Path.create({
+  const anchors = await anchorRoute(deviceId, path)
+  const created = await Path.create({
     userId,
     deviceId,
     name,
     path,
     holeCount: holesNeeded(path),
+    ...(anchors.length ? { anchors } : {}),
     isPublic,
     ...(isPublic ? { publishedAt: new Date() } : {}),
     ...(difficulty ? { difficulty, grade: effectiveGrade(difficulty) } : {}),
   })
+  // Anchors stay on the server (they name the arena's hardware).
+  const plain = created.toObject() as Record<string, unknown>
+  delete plain.anchors
+  return plain
 }
 
 type GetAllPathOptions = {
@@ -56,8 +63,16 @@ export const getAllPath = async (userId: string, options: GetAllPathOptions = {}
   ]);
 
   // A board's MAC only for boards the player has played on: boards found in the board search stay anonymous.
-  const played = new Set((await Session.distinct("deviceId", { userId })).map(String));
+  const [playedIds, playability] = await Promise.all([
+    Session.distinct("deviceId", { userId }),
+    // Whether each route still lines up with its arena (peg boards moved or removed since it was made).
+    playabilityOnOwnArenas(data.map((row) => row._id)),
+  ]);
+  const played = new Set(playedIds.map(String));
   for (const row of data as any[]) {
+    const p = playability.get(String(row._id));
+    row.playable = p?.playable ?? true;
+    row.unplayableReason = p?.reason ?? null;
     if (row.deviceId && typeof row.deviceId === "object" && !played.has(String(row.deviceId._id))) {
       row.deviceId = { _id: row.deviceId._id, name: row.deviceId.name };
     }
@@ -106,7 +121,12 @@ export const updatePathService = async (userId: string, pathId: string, ops: Upd
   if (!hasSet) return null;
 
   const $set: Record<string, unknown> = { ...ops.$set };
-  if (ops.$set?.path) $set.holeCount = holesNeeded(ops.$set.path);
+  if (ops.$set?.path) {
+    $set.holeCount = holesNeeded(ops.$set.path);
+    // New steps: anchored to the arena as it is now (so re-saving a route after the arena changed makes it playable again).
+    const route = await Path.findOne({ _id: pathId, userId }).select("deviceId").lean();
+    if (route?.deviceId) $set.anchors = await anchorRoute(route.deviceId, ops.$set.path);
+  }
 
   const filter: Record<string, unknown> = {
     _id: new mongoose.Types.ObjectId(pathId),

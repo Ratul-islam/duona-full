@@ -44,6 +44,12 @@ export type RouteCardModel = {
   owned?: boolean;
   /** Difficulty shown, 1 (beginner) to 5 (expert); null when not graded. */
   grade?: number | null;
+  /** The arena it was made on (its id). */
+  arenaId?: string;
+  /** False when that arena's peg boards were moved or removed since: it can't be played there as it is. */
+  playable?: boolean;
+  /** Why it can't be played, from the server. */
+  unplayableReason?: string | null;
 };
 
 export type SessionInfo = {
