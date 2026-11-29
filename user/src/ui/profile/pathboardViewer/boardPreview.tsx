@@ -49,6 +49,8 @@ const FOCUS_MAX_ZOOM = 1.15;
 const EASE_OUT = Easing.bezier(0.23, 1, 0.32, 1);
 const SETTLE = { duration: 400, dampingRatio: 1 } as const;
 const REPLAY_STEP_MS = 520;
+/** Space kept clear around the board inside its frame (px), so nothing touches the edge. */
+const EDGE = 14;
 
 /** Entering animation: fades in while growing from `from` (never from 0), after `delay` ms. */
 function popIn(delay: number, from = 0.6) {
@@ -178,9 +180,10 @@ export function BoardPreview({
   }, [board, path]);
 
   // ---- Viewport and zoom ----
-  const fitScale = board && viewW ? Math.min(viewW / board.width, maxHeight / board.height, 1) : 1;
-  // Full screen: all the height there is. In the card: only as tall as the board needs.
-  const viewH = board ? (fullscreen ? maxHeight : Math.min(maxHeight, Math.max(180, board.height * fitScale))) : 180;
+  // Fitted inside the frame with EDGE all round.
+  const fitScale = board && viewW ? Math.min((viewW - EDGE * 2) / board.width, (maxHeight - EDGE * 2) / board.height, 1) : 1;
+  // Full screen: all the height there is. In the card: only as tall as the board needs (plus its margin).
+  const viewH = board ? (fullscreen ? maxHeight : Math.min(maxHeight, Math.max(180, board.height * fitScale + EDGE * 2))) : 180;
   const minScale = fitScale;
   const maxScale = Math.max(fitScale * 1.5, MAX_ZOOM * Math.min(1, fitScale * 2.5), 1.2);
 
@@ -194,7 +197,7 @@ export function BoardPreview({
     const x1 = Math.max(...pts.map((p) => p.cx)) + pad;
     const y0 = Math.min(...pts.map((p) => p.cy)) - pad;
     const y1 = Math.max(...pts.map((p) => p.cy)) + pad;
-    const sc = Math.max(minScale, Math.min(FOCUS_MAX_ZOOM, viewW / (x1 - x0), viewH / (y1 - y0)));
+    const sc = Math.max(minScale, Math.min(FOCUS_MAX_ZOOM, (viewW - EDGE * 2) / (x1 - x0), (viewH - EDGE * 2) / (y1 - y0)));
     return { scale: sc, cx: (x0 + x1) / 2, cy: (y0 + y1) / 2 };
   }, [board, uses, viewW, viewH, minScale]);
 
@@ -208,12 +211,12 @@ export function BoardPreview({
   const bh = board?.height ?? 0;
   const [zoomed, setZoomed] = useState(false);
 
-  /** Keeps the board covering the viewport (or centred when it's smaller). */
+  /** Keeps the board in the frame (its edges may come to EDGE from the frame's), or centred when it fits. */
   const clampX = useCallback(
     (x: number, sc: number) => {
       "worklet";
       const w = bw * sc;
-      return w <= viewW ? (viewW - w) / 2 : Math.min(0, Math.max(viewW - w, x));
+      return w <= viewW - EDGE * 2 ? (viewW - w) / 2 : Math.min(EDGE, Math.max(viewW - w - EDGE, x));
     },
     [bw, viewW]
   );
@@ -221,7 +224,7 @@ export function BoardPreview({
     (y: number, sc: number) => {
       "worklet";
       const h = bh * sc;
-      return h <= viewH ? (viewH - h) / 2 : Math.min(0, Math.max(viewH - h, y));
+      return h <= viewH - EDGE * 2 ? (viewH - h) / 2 : Math.min(EDGE, Math.max(viewH - h - EDGE, y));
     },
     [bh, viewH]
   );
@@ -508,34 +511,6 @@ export function BoardPreview({
                 : null}
             </Animated.View>
 
-            {/* Controls over the board */}
-            <View style={s.controls} pointerEvents="box-none">
-              {path.length ? (
-                <Pressable
-                  onPress={startReplay}
-                  accessibilityRole="button"
-                  accessibilityLabel={replaying ? "Stop replay" : "Replay the route step by step"}
-                  style={({ pressed }) => [s.replay, { backgroundColor: replaying ? colors.text : colors.accent }, pressed && s.pressed]}
-                >
-                  <Ionicons name={replaying ? "stop" : "play"} size={13} color={replaying ? colors.bg : colors.onAccent} />
-                  <Text style={[s.replayText, { color: replaying ? colors.bg : colors.onAccent }]}>
-                    {replaying ? `Step ${replayStep} / ${path.length}` : "Replay"}
-                  </Text>
-                </Pressable>
-              ) : null}
-              {canZoom || onExpand ? (
-                <View style={s.zoomGroup}>
-                  {canZoom ? <ZoomButton icon="remove" label="Zoom out" onPress={() => zoomBy(1 / 1.5)} s={s} color={colors.text} /> : null}
-                  {canZoom ? <ZoomButton icon="add" label="Zoom in" onPress={() => zoomBy(1.5)} s={s} color={colors.text} /> : null}
-                  {fullscreen ? (
-                    <ZoomButton icon="scan-outline" label="Show the whole arena" onPress={() => fitAll(true)} s={s} color={colors.text} />
-                  ) : onExpand ? (
-                    <ZoomButton icon="expand" label="Full screen" onPress={onExpand} s={s} color={colors.text} />
-                  ) : null}
-                </View>
-              ) : null}
-            </View>
-
             {replaying && currentHand >= 0 ? (
               <View style={[s.handTag, { backgroundColor: currentHand === 0 ? colors.handLeft : colors.handRight }]} pointerEvents="none">
                 <Ionicons name={currentHand === 0 ? "hand-left" : "hand-right"} size={12} color="#FFFFFF" />
@@ -547,10 +522,41 @@ export function BoardPreview({
       </GestureHandlerRootView>
     );
   }
+  // Controls under the board, never over it: Replay on the left, zoom and full screen on the right.
+  const controlsStrip =
+    board && !loading && (path.length || canZoom || onExpand) ? (
+      <View style={s.controls}>
+        {path.length ? (
+          <Pressable
+            onPress={startReplay}
+            accessibilityRole="button"
+            accessibilityLabel={replaying ? "Stop replay" : "Replay the route step by step"}
+            style={({ pressed }) => [s.replay, { backgroundColor: replaying ? colors.text : colors.accent }, pressed && s.pressed]}
+          >
+            <Ionicons name={replaying ? "stop" : "play"} size={13} color={replaying ? colors.bg : colors.onAccent} />
+            <Text style={[s.replayText, { color: replaying ? colors.bg : colors.onAccent }]}>
+              {replaying ? `Step ${replayStep} / ${path.length}` : "Replay"}
+            </Text>
+          </Pressable>
+        ) : null}
+        {canZoom || onExpand ? (
+          <View style={s.zoomGroup}>
+            {canZoom ? <ZoomButton icon="remove" label="Zoom out" onPress={() => zoomBy(1 / 1.5)} s={s} color={colors.text} /> : null}
+            {canZoom ? <ZoomButton icon="add" label="Zoom in" onPress={() => zoomBy(1.5)} s={s} color={colors.text} /> : null}
+            {fullscreen ? (
+              <ZoomButton icon="scan-outline" label="Show the whole arena" onPress={() => fitAll(true)} s={s} color={colors.text} />
+            ) : onExpand ? (
+              <ZoomButton icon="expand" label="Full screen" onPress={onExpand} s={s} color={colors.text} />
+            ) : null}
+          </View>
+        ) : null}
+      </View>
+    ) : null;
 
   return (
     <View style={[s.card, fullscreen && s.cardFull]} onLayout={onLayout}>
       {body}
+      {controlsStrip}
 
       <View style={s.legend}>
         <LegendDot color={colors.handLeft} label="Left" s={s} />
@@ -684,18 +690,21 @@ const makeStyles = (c: ThemeColors) =>
       backgroundColor: c.text,
     },
 
+    // Under the board: Replay on the left, zoom and full screen on the right.
     controls: {
-      position: "absolute",
-      left: 10,
-      right: 10,
-      bottom: 10,
       flexDirection: "row",
       alignItems: "center",
       justifyContent: "space-between",
+      gap: 10,
+      paddingHorizontal: 12,
+      paddingVertical: 10,
+      borderTopWidth: StyleSheet.hairlineWidth,
+      borderTopColor: c.border,
+      backgroundColor: c.surface,
     },
     replay: { flexDirection: "row", alignItems: "center", gap: 6, height: 34, paddingHorizontal: 14, borderRadius: 17 },
     replayText: { fontFamily: fonts.bold, fontSize: 12.5 },
-    zoomGroup: { flexDirection: "row", borderRadius: 17, overflow: "hidden", backgroundColor: c.surface, borderWidth: 1, borderColor: c.border },
+    zoomGroup: { marginLeft: "auto", flexDirection: "row", borderRadius: 17, overflow: "hidden", backgroundColor: c.surface, borderWidth: 1, borderColor: c.border },
     zoomBtn: { width: 36, height: 34, alignItems: "center", justifyContent: "center" },
     pressed: { opacity: 0.75 },
     handTag: {

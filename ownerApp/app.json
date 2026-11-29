@@ -4,7 +4,7 @@
     "slug": "duonamic-owner",
     "version": "1.0.0",
     "orientation": "portrait",
-    "icon": "./assets/images/icon.png",
+    "icon": "./assets/images/app-icon/icon.png",
     "adaptiveIcon": {
       "foregroundImage": "./assets/images/icon.png"
     },
@@ -18,7 +18,12 @@
         "ITSAppUsesNonExemptEncryption": false,
         "NSBluetoothAlwaysUsageDescription": "Allow Arena Studio to connect to your arena."
       },
-      "bundleIdentifier": "com.duonamicarena.owner"
+      "bundleIdentifier": "com.duonamicarena.owner",
+      "icon": {
+        "light": "./assets/images/app-icon/icon-light.png",
+        "dark": "./assets/images/app-icon/icon-dark.png",
+        "tinted": "./assets/images/app-icon/icon-tinted.png"
+      }
     },
     "android": {
       "permissions": [
@@ -31,8 +36,9 @@
         "android.permission.BLUETOOTH_SCAN"
       ],
       "adaptiveIcon": {
-        "foregroundImage": "./assets/images/icon.jpeg",
-        "backgroundColor": "#E6F4FE"
+        "foregroundImage": "./assets/images/app-icon/adaptive-foreground.png",
+        "monochromeImage": "./assets/images/app-icon/adaptive-monochrome.png",
+        "backgroundColor": "#FFFFFF"
       },
       "edgeToEdgeEnabled": true,
       "predictiveBackGestureEnabled": false,
@@ -58,11 +64,12 @@
       [
         "expo-splash-screen",
         {
-          "image": "./assets/images/splash.jpeg",
+          "image": "./assets/images/app-icon/splash-light.png",
           "imageWidth": 200,
           "resizeMode": "contain",
           "backgroundColor": "#ffffff",
           "dark": {
+            "image": "./assets/images/app-icon/splash-dark.png",
             "backgroundColor": "#000000"
           }
         }
@@ -83,6 +90,13 @@
             "central"
           ],
           "bluetoothAlwaysPermission": "Allow Arena Studio to connect to your arena."
+        }
+      ],
+      [
+        "./plugins/withNightAppIcon",
+        {
+          "foregroundDir": "assets/images/app-icon/android-night",
+          "backgroundColor": "#000000"
         }
       ]
     ],

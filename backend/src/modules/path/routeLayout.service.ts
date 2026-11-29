@@ -12,12 +12,13 @@ import { Path, holesNeeded } from "./path.model.js";
  * boards are added, removed or renumbered, and says nothing about where the holes physically are. So when a route
  * is saved, each hole it uses is anchored: which physical peg board (hardware id), which hole on it, and where it
  * was. Before the route is played on its own arena it's checked against the arena now:
- *  - a peg board it uses is gone, switched off or that hole isn't mapped any more: not playable;
- *  - one of its holes has moved more than a fifth of its peg board's size (a turn counts): not playable;
- *  - otherwise (peg boards added, or renumbered without moving): playable, with its steps renumbered to match.
- * On another arena only the hole count matters, as before. Anchors are never sent to the apps (hardware ids).
+ *  - a peg board it uses is gone, switched off or that hole isn't mapped any more: layout updated;
+ *  - one of its holes has moved more than a fifth of its peg board's size (a turn counts): layout updated;
+ *  - otherwise (peg boards added, or renumbered without moving): it matches, with its steps renumbered to match.
+ * "Layout updated" is a warning, not a lock: the apps say to make sure the arena matches, and the board gets the
+ * route as saved. On another arena only the hole count matters, as before. Anchors are never sent to the apps.
  * The arena's whole layout is kept too, so the route is always drawn and edited as it was made (an edit is
- * anchored on that layout, so a route made before a rearrangement stays unplayable: make a new one).
+ * anchored on that layout, so a route made before a rearrangement keeps its warning).
  */
 
 export type PathStep = [number, number];
@@ -155,14 +156,14 @@ export async function routePlayability(
       return {
         playable: false,
         code: "ROUTE_LAYOUT_CHANGED",
-        reason: "The arena's layout has been updated since this route was made (a peg board it uses was removed, switched off or remapped), so it can't be played.",
+        reason: "The arena's layout has been updated since this route was made (a peg board it uses was removed, switched off or remapped). Make sure the layout matches before you play it.",
       };
     }
     if (Math.hypot(now.x - a.x, now.y - a.y) > a.tol + 1e-6) {
       return {
         playable: false,
         code: "ROUTE_LAYOUT_CHANGED",
-        reason: `The arena's layout has been updated since this route was made (peg board ${now.board} moved), so it can't be played.`,
+        reason: `The arena's layout has been updated since this route was made (peg board ${now.board} moved). Make sure the layout matches before you play it.`,
       };
     }
     renumber.set(a.g, now.g);
@@ -192,15 +193,6 @@ export async function loadRouteForCheck(pathId: Types.ObjectId | string): Promis
   return route;
 }
 
-/** The route's steps for this arena, or a 409 saying why it can't be played. */
-export async function requirePlayable(pathId: Types.ObjectId | string, deviceId: Types.ObjectId | string): Promise<PathStep[]> {
-  const route = await loadRouteForCheck(pathId);
-  if (!route) throw new AppError("Route not found", 404, "PATH_NOT_FOUND");
-  const result = await routePlayability(route, deviceId);
-  if (!result.playable) throw new AppError(result.reason, 409, result.code);
-  return result.steps;
-}
-
 /** Playability of several routes on their own arenas (for route lists): two reads, plus one layout read per arena. */
 export async function playabilityOnOwnArenas(routeIds: (Types.ObjectId | string)[]) {
   const out = new Map<string, { playable: boolean; reason: string | null }>();
@@ -228,8 +220,8 @@ export async function playabilityOnOwnArenas(routeIds: (Types.ObjectId | string)
 }
 
 /**
- * The route's steps in this arena's numbering for the board, or a 409 if its arena changed under it. Only the
- * layout is checked here: on another arena the steps are as saved and the hole count is checked by the caller
+ * The route's steps in this arena's numbering for the board. If its arena's layout was updated since it was made,
+ * that's only a warning (shown in the apps): the steps go to the board as saved. Only the layout is checked here: on another arena the steps are as saved and the hole count is checked by the caller
  * (requireRouteFits, against the board's own count).
  */
 export async function stepsForArena(pathId: Types.ObjectId | string, deviceId: Types.ObjectId | string): Promise<PathStep[]> {
@@ -238,8 +230,10 @@ export async function stepsForArena(pathId: Types.ObjectId | string, deviceId: T
   const steps = (route.path ?? []).filter(Array.isArray) as PathStep[];
   if (!sameId(route.deviceId, deviceId) || !route.anchors?.length) return steps;
   const result = await routePlayability(route, deviceId);
-  if (!result.playable) throw new AppError(result.reason, 409, result.code);
-  return result.steps;
+  if (result.playable) return result.steps;
+  // Its layout was updated: only a warning (the player checks the arena matches). The board gets it as saved.
+  if (result.code === "ROUTE_LAYOUT_CHANGED") return steps;
+  throw new AppError(result.reason, 409, result.code);
 }
 
 /** As stepsForArena, but null when it can't be played (for background work that mustn't throw). */

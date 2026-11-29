@@ -402,7 +402,7 @@ export default function ManageDeviceScreen() {
           items={[
             { id: "qr", title: "Player QR code", iosIcon: "qrcode" },
             { id: "rename", title: "Edit details", iosIcon: "pencil", disabled: busy },
-            { id: "arrange", title: "Arrange peg boards", iosIcon: "rectangle.3.group", disabled: modules.length === 0 },
+            { id: "arrange", title: "Arrange obstacles", iosIcon: "rectangle.3.group", disabled: modules.length === 0 },
             { id: "sync", title: "Sync layout to arena", iosIcon: "arrow.triangle.2.circlepath", disabled: busy },
             { id: "testAll", title: "Test all peg boards", iosIcon: "waveform.path.ecg", disabled: busy || modules.length === 0 },
             { id: "remove", title: "Remove arena", iosIcon: "trash", destructive: true, disabled: busy },
@@ -502,7 +502,7 @@ export default function ManageDeviceScreen() {
       {/* The board as it's mounted, and its modules */}
       <Animated.View entering={enter(2)}>
         <SectionTitle
-          title={name || "Peg boards"}
+          title="Customize your arena"
           count={modules.length}
           right={
             modules.length && isOnline && linksKnown ? (
@@ -550,7 +550,7 @@ export default function ManageDeviceScreen() {
                 onPress={openArrange}
                 disabled={!mappedCount}
                 style={s.flex}
-                accessibilityLabel="Arrange peg boards on the arena"
+                accessibilityLabel="Arrange obstacles on the arena"
               />
               <Button title="Add obstacles" icon="add" size="sm" onPress={addModule} style={s.flex} accessibilityLabel="Add obstacles" />
             </View>

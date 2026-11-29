@@ -24,6 +24,8 @@ import { useTheme } from "../../src/ui/theme/theme";
 const PAD = 0.75;
 /** Hole size, in cells (as the player app draws them). */
 const HOLE = 0.92;
+/** The square the peg board's number is centred in, in cells (the empty spot is a cell from the nearest holes). */
+const TAG_SPOT = 1.2;
 /** Free space kept around the modules, in cells, to drag into. */
 const MARGIN = 3;
 const EDGE = 12;
@@ -207,7 +209,7 @@ export default function ArrangeBoardScreen() {
 
   const appBar = (
     <AppBar
-      title="Arrange peg boards"
+      title="Arrange obstacles"
       subtitle={dirty ? "Unsaved" : `${pieces.length} ${pieces.length === 1 ? "peg board" : "peg boards"}`}
       onBack={() => router.back()}
       right={
@@ -402,6 +404,10 @@ function ModulePiece({
   const w = (plate.w + PAD * 2) * unit;
   const h = (plate.h + PAD * 2) * unit;
   const hole = HOLE * unit;
+  // The peg board's number sits on the empty spot at its holes' bottom right (a standard peg board has no hole
+  // there, whichever way it's turned): a cell from the nearest holes, clear of the border.
+  const spot = unit * TAG_SPOT;
+  const tagFont = Math.max(8, Math.round(unit * 0.32));
   const border = clash ? colors.danger : selected ? colors.accent : colors.borderStrong;
 
   return (
@@ -456,7 +462,7 @@ function ModulePiece({
           <AppText style={{ color: colors.textFaint, fontFamily: fonts.condensedBold, fontSize: Math.max(8, hole * 0.38) }}>{hl.index + 1}</AppText>
         </View>
       ))}
-      {/* The peg board's number over the holes, at the plate's bottom right, turned with it. */}
+      {/* The peg board's number on the empty spot at its holes' bottom right, turned with the plate. */}
       <View
         pointerEvents="none"
         style={{
@@ -468,9 +474,22 @@ function ModulePiece({
           transform: [{ rotate: `${(-plate.theta * 180) / Math.PI}deg` }],
         }}
       >
-        <View style={s.plateTagSpot}>
-          <View style={[s.plateTag, { backgroundColor: selected ? colors.accent : colors.surface, borderColor: selected ? colors.accent : colors.borderStrong }]}>
-            <AppText style={[s.plateLabel, { color: selected ? colors.onAccent : colors.text, fontSize: Math.max(9, unit * 0.32) }]}>P{piece.index}</AppText>
+        <View style={[s.plateTagSpot, { left: w - PAD * unit - spot / 2, top: h - PAD * unit - spot / 2, width: spot, height: spot }]}>
+          <View
+            style={[
+              s.plateTag,
+              {
+                paddingHorizontal: Math.max(3, Math.round(unit * 0.12)),
+                backgroundColor: selected ? colors.accent : colors.surface,
+                borderColor: selected ? colors.accent : colors.borderStrong,
+              },
+            ]}
+          >
+            <AppText
+              style={[s.plateLabel, { color: selected ? colors.onAccent : colors.text, fontSize: tagFont, lineHeight: Math.round(tagFont * 1.25) }]}
+            >
+              P{piece.index}
+            </AppText>
           </View>
         </View>
       </View>
@@ -517,12 +536,11 @@ const s = StyleSheet.create({
   viewport: { flex: 1, overflow: "hidden" },
   inactive: { opacity: 0.5 },
   plate: { position: "absolute" },
-  // Top right: the top-left corner is the cut one.
-  // The tag itself (placed by plateTagSpot).
-  plateTag: { paddingHorizontal: 6, paddingVertical: 1, borderRadius: 7, borderWidth: 1 },
-  // The plate's bottom right: no hole there on a standard peg board (and drawn over the holes anyway).
-  plateTagSpot: { position: "absolute", right: 4, bottom: 4 },
-  plateLabel: { fontFamily: fonts.bold },
+  // The tag itself: a small pill, centred in plateTagSpot.
+  plateTag: { borderRadius: 999, borderWidth: 1 },
+  // A square around the empty spot at the holes' bottom right (set per plate).
+  plateTagSpot: { position: "absolute", alignItems: "center", justifyContent: "center" },
+  plateLabel: { fontFamily: fonts.bold, includeFontPadding: false, textAlignVertical: "center" },
   hole: { position: "absolute", borderWidth: 1, alignItems: "center", justifyContent: "center" },
   dock: { position: "absolute", left: 0, right: 0, bottom: 0, alignItems: "center", paddingHorizontal: 12, gap: 10 },
   toast: { paddingHorizontal: 14, paddingVertical: 8, borderRadius: radius.pill, maxWidth: 420 },

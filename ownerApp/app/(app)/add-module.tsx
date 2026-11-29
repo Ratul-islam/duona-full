@@ -34,7 +34,7 @@ export default function AddModuleScreen() {
         await masterDeviceService.togglePairingMode(macAddress, { enable: true });
       } catch (error) {
         // e.g. the board is offline: it can't look for modules, so say why.
-        showAlert("Couldn't start looking for peg boards", getErrorMessage(error), [{ text: "OK", onPress: () => router.back() }]);
+        showAlert("Couldn't start looking for obstacles", getErrorMessage(error), [{ text: "OK", onPress: () => router.back() }]);
       }
     };
 
@@ -144,7 +144,7 @@ export default function AddModuleScreen() {
             </View>
           </View>
           <AppText variant="display" align="center">
-            Looking for peg boards
+            Looking for obstacles
           </AppText>
           <AppText tone="muted" align="center" style={s.lead}>
             Power on the new peg board, then hold its BOOT button for 3 seconds to turn on pairing mode: its lights turn blue.

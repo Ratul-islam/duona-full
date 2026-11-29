@@ -46,9 +46,9 @@ export type RouteCardModel = {
   grade?: number | null;
   /** The arena it was made on (its id). */
   arenaId?: string;
-  /** False when that arena's peg boards were moved or removed since: it can't be played there as it is. */
+  /** False when that arena's peg boards were moved or removed since: a warning to check the layout matches. */
   playable?: boolean;
-  /** Why it can't be played, from the server. */
+  /** What changed, from the server. */
   unplayableReason?: string | null;
 };
 

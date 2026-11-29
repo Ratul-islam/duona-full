@@ -312,7 +312,7 @@ export default function PathDetailsScreen() {
           <Chip icon="bookmark" label={`${path.savesCount ?? 0} ${path.savesCount === 1 ? "save" : "saves"}`} tone={isSaved ? "accent" : undefined} />
           <Chip icon="footsteps" label={`${path.path?.length ?? 0} steps`} />
           {path.holeCount ? <Chip icon="grid" label={`Needs ${path.holeCount} holes`} /> : null}
-          {path.playable === false ? <Chip icon="git-compare-outline" tone="warning" label="Layout updated · can't be played" /> : null}
+          {path.playable === false ? <Chip icon="warning-outline" tone="warning" label="Layout updated · check it matches" /> : null}
         </View>
 
         <View style={s.actions}>

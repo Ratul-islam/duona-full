@@ -48,7 +48,7 @@ export function RouteCard({
   const styles = useThemedStyles(makeStyles);
   // The connected board has too few holes for this route.
   const tooBig = !!device?.holeCount && item.holeCount > device.holeCount;
-  // Its arena's peg boards were moved or removed since it was made: it can't be played there as it is.
+  // Its arena's peg boards were moved or removed since it was made: a warning to check the layout before playing.
   const layoutChanged = item.playable === false;
   const graded = difficultyColor(item.grade);
   // The tag's colour as a gradient: the level's colour into a deeper shade (accent for public routes without a
@@ -68,7 +68,7 @@ export function RouteCard({
     <Pressable
       onPress={onPress}
       accessibilityRole="button"
-      accessibilityLabel={`${item.title || "Untitled route"}, ${item.steps} steps${item.grade ? `, ${difficultyLabel(item.grade)}` : ""}, ${item.isPublic ? "public" : "private"}${layoutChanged ? ", arena layout updated, can't be played" : ""}`}
+      accessibilityLabel={`${item.title || "Untitled route"}, ${item.steps} steps${item.grade ? `, ${difficultyLabel(item.grade)}` : ""}, ${item.isPublic ? "public" : "private"}${layoutChanged ? ", arena layout updated" : ""}`}
       style={({ pressed }) => [styles.card, pressed && styles.pressed]}
     >
       <View style={styles.body}>
@@ -142,9 +142,9 @@ export function RouteCard({
             )}
             {item.verified ? <VerifiedBadge compact /> : null}
             {layoutChanged ? (
-              <View style={[styles.status, { backgroundColor: colors.dangerSoft }]}>
-                <Ionicons name="git-compare-outline" size={10} color={colors.danger} />
-                <Text style={[styles.statusText, { color: colors.danger }]}>LAYOUT UPDATED</Text>
+              <View style={[styles.status, { backgroundColor: colors.warningSoft }]}>
+                <Ionicons name="warning-outline" size={10} color={colors.warning} />
+                <Text style={[styles.statusText, { color: colors.warning }]}>LAYOUT UPDATED</Text>
               </View>
             ) : null}
             {tooBig ? (

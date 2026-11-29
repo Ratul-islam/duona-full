@@ -4,7 +4,7 @@
     "slug": "frontend",
     "version": "1.0.0",
     "orientation": "portrait",
-    "icon": "./assets/images/icon.jpeg",
+    "icon": "./assets/images/app-icon/icon.png",
     "scheme": "frontend",
     "userInterfaceStyle": "automatic",
     "ios": {
@@ -13,7 +13,12 @@
         "NSCameraUsageDescription": "Allow this app to access your camera to scan the device QR code.",
         "ITSAppUsesNonExemptEncryption": false
       },
-      "bundleIdentifier": "com.duonamicarena.app"
+      "bundleIdentifier": "com.duonamicarena.app",
+      "icon": {
+        "light": "./assets/images/app-icon/icon-light.png",
+        "dark": "./assets/images/app-icon/icon-dark.png",
+        "tinted": "./assets/images/app-icon/icon-tinted.png"
+      }
     },
     "android": {
       "permissions": [
@@ -22,8 +27,9 @@
         "android.permission.RECORD_AUDIO"
       ],
       "adaptiveIcon": {
-        "foregroundImage": "./assets/images/icon.jpeg",
-        "backgroundColor": "#E6F4FE"
+        "foregroundImage": "./assets/images/app-icon/adaptive-foreground.png",
+        "monochromeImage": "./assets/images/app-icon/adaptive-monochrome.png",
+        "backgroundColor": "#FFFFFF"
       },
       "predictiveBackGestureEnabled": false,
       "package": "com.duonamicarena.app"
@@ -45,11 +51,12 @@
       [
         "expo-splash-screen",
         {
-          "image": "./assets/images/splash.jpeg",
+          "image": "./assets/images/app-icon/splash-light.png",
           "imageWidth": 200,
           "resizeMode": "contain",
           "backgroundColor": "#ffffff",
           "dark": {
+            "image": "./assets/images/app-icon/splash-dark.png",
             "backgroundColor": "#000000"
           }
         }
@@ -65,7 +72,14 @@
       "expo-image",
       "expo-status-bar",
       "expo-web-browser",
-      "@react-native-google-signin/google-signin"
+      "@react-native-google-signin/google-signin",
+      [
+        "./plugins/withNightAppIcon",
+        {
+          "foregroundDir": "assets/images/app-icon/android-night",
+          "backgroundColor": "#000000"
+        }
+      ]
     ],
     "experiments": {
       "typedRoutes": true,

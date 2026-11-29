@@ -254,7 +254,7 @@ export default function RouteEditorVisualScreen() {
         setWasPublic(!!found.isPublic);
         setDifficulty(found.difficulty ?? null);
         // Its own layout, as it was when it was made: the route stays on it, even after the owner rearranges
-        // the arena (then it can't be played there any more, and says so).
+        // the arena (then it warns to check the layout matches).
         setModulesLoading(true);
         try {
           const board: any = await pathService.getPathBoard(String(pathId));
@@ -291,8 +291,8 @@ export default function RouteEditorVisualScreen() {
       })
       .catch(() => setLiveMac(null));
   }, []);
-  // Not on a route whose arena was rearranged since: its hole numbers no longer match the arena.
-  const previewMac = activeMac ?? (layoutUpdated ? undefined : editMac);
+  // Blinks the hole by its number in the route (what the board lights when it's played).
+  const previewMac = activeMac ?? editMac;
   const canPreview = !!liveMac && !!previewMac && liveMac.toUpperCase() === String(previewMac).toUpperCase();
 
   /** Blinks the tapped hole on the board, so the player sees which one they're setting. Best effort. */
@@ -305,7 +305,7 @@ export default function RouteEditorVisualScreen() {
     const trimmed = name.trim();
     if (!trimmed) return showAlert("Name required", "Give this route a name.");
     if (trimmed.length > 16) return showAlert("Limit exceeded", "Max 16 characters.");
-    if (!path.length) return showAlert("Empty route", "Tap holds to build a sequence.");
+    if (!path.length) return showAlert("Empty route", "Tap holes to build your route.");
     if (!activeMac && !activeDeviceId && !isEdit) return showAlert("Pick an arena", "Choose the arena this route is for.");
 
     const payload = {
@@ -510,9 +510,9 @@ export default function RouteEditorVisualScreen() {
             </View>
           </View>
           {layoutUpdated ? (
-            <Text style={[styles.offlineNote, { color: colors.danger }]}>
-              <Ionicons name="git-compare-outline" size={12} color={colors.danger} /> Layout updated: the arena has changed since this
-              route was made. It stays on its original layout (shown here), so it can&apos;t be played on the arena any more.
+            <Text style={[styles.offlineNote, { color: colors.warning }]}>
+              <Ionicons name="warning-outline" size={12} color={colors.warning} /> Layout updated: the arena has changed since this
+              route was made. It&apos;s shown on its original layout; make sure the arena matches before you play it.
             </Text>
           ) : null}
           {offlineLayout ? (
@@ -555,7 +555,7 @@ export default function RouteEditorVisualScreen() {
         {/* LOWER CARD: DYNAMIC CANVAS CONTAINER */}
         {choosing ? null : (
         <View style={[styles.card, styles.canvasCard]}>
-          <Text style={styles.canvasTitle}>Tap pegs to build your route</Text>
+          <Text style={styles.canvasTitle}>Tap holes to build your route</Text>
 
           {modulesLoading || bootLoading ? (
             <View style={styles.canvasLoading}>

@@ -39,6 +39,7 @@ export function ViewerActions({
   saveBusy,
 
   uploadEnabled,
+  beforeUpload,
   onUpload,
   uploadLabel,
   uploadBusy,
@@ -72,6 +73,8 @@ export function ViewerActions({
   saveBusy: boolean;
 
   uploadEnabled: boolean;
+  /** Asked before sending (e.g. the route's layout was updated): false cancels. */
+  beforeUpload?: () => Promise<boolean>;
   onUpload?: ActionFn;
   uploadLabel: string;
   uploadBusy: boolean;
@@ -118,8 +121,9 @@ export function ViewerActions({
       (e) => ({ type: "error", title: "Failed", message: e?.message || "Try again." })
     );
 
-  const runUpload = () => {
+  const runUpload = async () => {
     if (!uploadEnabled) return;
+    if (beforeUpload && !(await beforeUpload())) return;
     safeRun(
       onUpload,
       { type: "info", title: "Uploading", message: "Sending to device…" },

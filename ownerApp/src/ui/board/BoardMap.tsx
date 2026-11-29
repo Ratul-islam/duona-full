@@ -18,6 +18,8 @@ const HOLE = 0.7;
 const MARGIN = 0.6;
 const MAX_HEIGHT = 240;
 const MAX_UNIT = 30;
+/** The square the peg board's number is centred in, in cells (the empty spot is a cell from the nearest holes). */
+const TAG_SPOT = 1.2;
 /** The card's padding and border, around the drawing. */
 const INSET = 12 + 1;
 
@@ -98,6 +100,10 @@ export function BoardMap({
               const w = (plate.w + PAD * 2) * unit;
               const h = (plate.h + PAD * 2) * unit;
               const hole = HOLE * unit;
+              // The peg board's number sits on the empty spot at its holes' bottom right (a standard peg board
+              // has no hole there, whichever way it's turned): a cell from the nearest holes, clear of the border.
+              const spot = unit * TAG_SPOT;
+              const tagFont = Math.max(8, Math.round(unit * 0.38));
               return (
                 <View key={m.hardwareId} pointerEvents="none" style={[StyleSheet.absoluteFill, !m.isActive && s.inactive]}>
                   <ChamferPlate
@@ -144,17 +150,35 @@ export function BoardMap({
                       transform: [{ rotate: `${(-plate.theta * 180) / Math.PI}deg` }],
                     }}
                   >
-                    <View style={s.tagSpot}>
-                    <View style={[s.tag, { backgroundColor: tone[link] === colors.borderStrong ? colors.surface : tone[link], borderColor: tone[link] }]}>
-                      <AppText
+                    <View
+                      style={[
+                        s.tagSpot,
+                        { left: w - PAD * unit - spot / 2, top: h - PAD * unit - spot / 2, width: spot, height: spot },
+                      ]}
+                    >
+                      <View
                         style={[
-                          s.label,
-                          { color: tone[link] === colors.borderStrong ? colors.text : colors.onAccent, fontSize: Math.max(9, unit * 0.4) },
+                          s.tag,
+                          {
+                            paddingHorizontal: Math.max(3, Math.round(unit * 0.14)),
+                            backgroundColor: tone[link] === colors.borderStrong ? colors.surface : tone[link],
+                            borderColor: tone[link],
+                          },
                         ]}
                       >
-                        P{m.index}
-                      </AppText>
-                    </View>
+                        <AppText
+                          style={[
+                            s.label,
+                            {
+                              color: tone[link] === colors.borderStrong ? colors.text : colors.onAccent,
+                              fontSize: tagFont,
+                              lineHeight: Math.round(tagFont * 1.25),
+                            },
+                          ]}
+                        >
+                          P{m.index}
+                        </AppText>
+                      </View>
                     </View>
                   </View>
                 </View>
@@ -170,10 +194,10 @@ const s = StyleSheet.create({
   wrap: { borderRadius: radius.lg, borderWidth: 1, padding: 12 },
   pressed: { opacity: 0.85 },
   inactive: { opacity: 0.45 },
-  // The tag itself (placed by tagSpot).
-  tag: { paddingHorizontal: 5, paddingVertical: 1, borderRadius: 6, borderWidth: 1 },
-  // The plate's bottom right: no hole there on a standard peg board (and drawn over the holes anyway).
-  tagSpot: { position: "absolute", right: 3, bottom: 3 },
-  label: { fontFamily: fonts.bold },
+  // The tag itself: a small pill, centred in tagSpot.
+  tag: { borderRadius: 999, borderWidth: 1 },
+  // A square around the empty spot at the holes' bottom right (set per drawing).
+  tagSpot: { position: "absolute", alignItems: "center", justifyContent: "center" },
+  label: { fontFamily: fonts.bold, includeFontPadding: false, textAlignVertical: "center" },
   hole: { position: "absolute", borderWidth: 1 },
 });

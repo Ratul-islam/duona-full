@@ -52,6 +52,8 @@ export interface PathBoardViewerProps {
   uploadBusy?: boolean;
   /** A warning above the board (e.g. the arena's layout was updated since the route was made). */
   notice?: string;
+  /** Asked before sending to the arena, with Cancel and a confirm button (e.g. the route's layout was updated). */
+  confirmUpload?: { title: string; message: string; confirmLabel?: string };
   canToggleLeaderboard?: boolean;
   isPublic?: boolean;
   onToggleLeaderboard?: ActionFn;
@@ -82,6 +84,7 @@ export function PathBoardViewer({
   uploadLabel = "Send to arena",
   uploadBusy = false,
   notice,
+  confirmUpload,
   canToggleLeaderboard = false,
   isPublic = false,
   onToggleLeaderboard,
@@ -224,7 +227,22 @@ export function PathBoardViewer({
     setLocalToast(t);
   };
 
+  // The send confirmation, while it's open: answered with true (continue) or false (cancel).
+  const [asking, setAsking] = useState<((ok: boolean) => void) | null>(null);
+  const answer = (ok: boolean) => {
+    asking?.(ok);
+    setAsking(null);
+  };
+  const beforeUpload = confirmUpload ? () => new Promise<boolean>((resolve) => setAsking(() => resolve)) : undefined;
+  // Closed while asking: that's a cancel.
+  useEffect(() => {
+    // eslint-disable-next-line react-hooks/set-state-in-effect -- settles the pending question when the viewer closes
+    if (!visible && asking) answer(false);
+    // eslint-disable-next-line react-hooks/exhaustive-deps -- only when the viewer closes
+  }, [visible]);
+
   const handleClose = () => {
+    if (asking) return answer(false);
     Animated.parallel([
       Animated.timing(modalScale, { toValue: 0.8, duration: 150, useNativeDriver: true }),
       Animated.timing(modalOpacity, { toValue: 0, duration: 150, useNativeDriver: true }),
@@ -309,10 +327,10 @@ export function PathBoardViewer({
             <ScrollView style={s.scroll} contentContainerStyle={s.content} showsVerticalScrollIndicator={false} bounces={false}>
               <ViewerToast toast={activeToast} />
               {notice ? (
-                <View style={[s.notice, { backgroundColor: colors.dangerSoft, borderColor: colors.danger }]} accessibilityRole="alert">
-                  <Ionicons name="git-compare-outline" size={18} color={colors.danger} />
+                <View style={[s.notice, { backgroundColor: colors.warningSoft, borderColor: colors.warning }]} accessibilityRole="alert">
+                  <Ionicons name="warning-outline" size={18} color={colors.warning} />
                   <View style={s.noticeText}>
-                    <Text style={[s.noticeTitle, { color: colors.danger }]}>ARENA LAYOUT UPDATED</Text>
+                    <Text style={[s.noticeTitle, { color: colors.warning }]}>ARENA LAYOUT UPDATED</Text>
                     <Text style={[s.noticeBody, { color: colors.text }]}>{notice}</Text>
                   </View>
                 </View>
@@ -360,6 +378,7 @@ export function PathBoardViewer({
                 isSaved={isSaved}
                 saveBusy={saveBusy}
                 uploadEnabled={uploadEnabled}
+                beforeUpload={beforeUpload}
                 onUpload={onUpload}
                 uploadLabel={uploadLabel}
                 uploadBusy={uploadBusy}
@@ -368,6 +387,35 @@ export function PathBoardViewer({
           </Pressable>
         </Animated.View>
       </Pressable>
+
+      {/* Asked before sending: over the card, inside this modal (another modal can't open over it on iOS). */}
+      {asking && confirmUpload ? (
+        <Pressable style={s.confirmBackdrop} onPress={() => answer(false)}>
+          <Pressable style={s.confirmCard} onPress={(e) => e.stopPropagation()} accessibilityViewIsModal accessibilityRole="alert">
+            <View style={[s.confirmIcon, { backgroundColor: colors.warningSoft }]}>
+              <Ionicons name="warning" size={24} color={colors.warning} />
+            </View>
+            <Text style={s.confirmTitle}>{confirmUpload.title}</Text>
+            <Text style={s.confirmMessage}>{confirmUpload.message}</Text>
+            <View style={s.confirmButtons}>
+              <Pressable
+                onPress={() => answer(false)}
+                accessibilityRole="button"
+                style={({ pressed }) => [s.confirmButton, { borderColor: colors.border }, pressed && s.closePressed]}
+              >
+                <Text style={[s.confirmButtonText, { color: colors.text }]}>Cancel</Text>
+              </Pressable>
+              <Pressable
+                onPress={() => answer(true)}
+                accessibilityRole="button"
+                style={({ pressed }) => [s.confirmButton, { backgroundColor: colors.warning, borderColor: colors.warning }, pressed && s.closePressed]}
+              >
+                <Text style={[s.confirmButtonText, { color: "#0A0A0A" }]}>{confirmUpload.confirmLabel ?? "Continue"}</Text>
+              </Pressable>
+            </View>
+          </Pressable>
+        </Pressable>
+      ) : null}
 
       {/* The board full screen, over the card. */}
       <Modal visible={fullBoard} animationType="fade" onRequestClose={() => setFullBoard(false)} statusBarTranslucent>
@@ -395,7 +443,7 @@ export function PathBoardViewer({
               path={path}
               loading={hardwareLoading}
               fullscreen
-              maxHeight={Math.max(260, winH - insets.top - insets.bottom - 120)}
+              maxHeight={Math.max(260, winH - insets.top - insets.bottom - 180)}
             />
           </View>
         </GestureHandlerRootView>
@@ -407,6 +455,14 @@ export function PathBoardViewer({
 
 const makeStyles = (c: ThemeColors) =>
   StyleSheet.create({
+    confirmBackdrop: { position: "absolute", top: 0, left: 0, right: 0, bottom: 0, backgroundColor: "rgba(0,0,0,0.6)", alignItems: "center", justifyContent: "center", padding: 24 },
+    confirmCard: { width: "100%", maxWidth: 360, backgroundColor: c.surface, borderRadius: 22, borderWidth: 1, borderColor: c.border, padding: 20, alignItems: "center", gap: 10 },
+    confirmIcon: { width: 48, height: 48, borderRadius: 24, alignItems: "center", justifyContent: "center" },
+    confirmTitle: { color: c.text, fontFamily: fonts.condensedBold, fontSize: 20, letterSpacing: 0.4, textTransform: "uppercase", textAlign: "center" },
+    confirmMessage: { color: c.textMuted, fontFamily: fonts.regular, fontSize: 14, lineHeight: 20, textAlign: "center" },
+    confirmButtons: { flexDirection: "row", gap: 10, marginTop: 8, alignSelf: "stretch" },
+    confirmButton: { flex: 1, minHeight: 46, borderRadius: 14, borderWidth: 1, alignItems: "center", justifyContent: "center", paddingHorizontal: 10 },
+    confirmButtonText: { fontFamily: fonts.condensedBold, fontSize: 15, letterSpacing: 0.6, textTransform: "uppercase" },
     notice: { flexDirection: "row", alignItems: "flex-start", gap: 10, padding: 12, borderRadius: 14, borderWidth: 1, marginBottom: 12 },
     noticeText: { flex: 1, gap: 2 },
     noticeTitle: { fontFamily: fonts.condensedBold, fontSize: 12, letterSpacing: 1 },

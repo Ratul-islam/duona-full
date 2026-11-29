@@ -264,10 +264,10 @@ export default function MyRoutesScreen() {
     !!route && !!deviceConnected?.holeCount && route.holeCount > deviceConnected.holeCount;
 
   /**
-   * A route whose arena changed under it (peg boards moved or removed), when that's the arena you'd play it on.
-   * On another arena only the hole count matters.
+   * A route whose arena's layout was updated since it was made (peg boards moved or removed), when that's the arena
+   * you'd play it on: a warning to check the layout matches. It can still be sent and played.
    */
-  const layoutBlocked = (route: RouteCardModel | null) =>
+  const layoutWarning = (route: RouteCardModel | null) =>
     !!route &&
     route.playable === false &&
     (!route.arenaId || !deviceConnected?.deviceId || String(route.arenaId) === String(deviceConnected.deviceId));
@@ -366,9 +366,6 @@ export default function MyRoutesScreen() {
     if (!isDeviceConnected) throw new Error("Pair a device session to upload.");
     if (!isOnlineMode) throw new Error("Hardware is in manual mode.");
     
-    if (layoutBlocked(selected)) {
-      throw new Error(selected.unplayableReason || "The arena's layout has been updated since this route was made, so it can't be played.");
-    }
     if (tooBigForBoard(selected)) {
       throw new Error(`This route needs ${selected.holeCount} holes; the connected arena has ${deviceConnected.holeCount}.`);
     }
@@ -692,16 +689,19 @@ export default function MyRoutesScreen() {
           onClose={() => setSelected(null)}
           
           /* UPLOAD GATE: Strictly blocked if user is disconnected or manual */
-          canUpload={isDeviceConnected && isOnlineMode && !tooBigForBoard(selected) && !layoutBlocked(selected)}
+          canUpload={isDeviceConnected && isOnlineMode && !tooBigForBoard(selected)}
           onUpload={onUpload}
-          uploadLabel={
-            layoutBlocked(selected)
-              ? "Layout updated"
-              : tooBigForBoard(selected)
-                ? `Needs ${selected?.holeCount} holes`
-                : uploadLabel
+          uploadLabel={tooBigForBoard(selected) ? `Needs ${selected?.holeCount} holes` : uploadLabel}
+          confirmUpload={
+            layoutWarning(selected)
+              ? {
+                  title: "Layout updated",
+                  message:
+                    "The arena's layout has been updated since this route was made, so its holes may not match. Make sure the layout matches before you play.",
+                  confirmLabel: "Continue anyway",
+                }
+              : undefined
           }
-          notice={layoutBlocked(selected) ? selected?.unplayableReason || "The arena's layout has been updated since this route was made, so it can't be played." : undefined}
           
           canToggleLeaderboard={!!selected?.owned}
           isPublic={!!selected?.isPublic}
