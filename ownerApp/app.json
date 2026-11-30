@@ -1,6 +1,6 @@
 {
   "expo": {
-    "name": "Arena Studio",
+    "name": "Duonamic Arena Studio",
     "slug": "duonamic-owner",
     "version": "1.0.0",
     "orientation": "portrait",
@@ -16,7 +16,7 @@
       "infoPlist": {
         "NSCameraUsageDescription": "Allow this app to access your camera to scan the device QR code.",
         "ITSAppUsesNonExemptEncryption": false,
-        "NSBluetoothAlwaysUsageDescription": "Allow Arena Studio to connect to your arena."
+        "NSBluetoothAlwaysUsageDescription": "Allow Duonamic Arena Studio to connect to your arena."
       },
       "bundleIdentifier": "com.duonamicarena.owner",
       "icon": {
@@ -89,7 +89,7 @@
           "modes": [
             "central"
           ],
-          "bluetoothAlwaysPermission": "Allow Arena Studio to connect to your arena."
+          "bluetoothAlwaysPermission": "Allow Duonamic Arena Studio to connect to your arena."
         }
       ],
       [

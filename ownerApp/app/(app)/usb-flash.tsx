@@ -161,7 +161,7 @@ export default function UsbFlashScreen() {
     setCheck({ deviceId: device.id, status: "checking" });
     if (!device.hasPermission && !(await requestUsbPermission(device).catch(() => false))) {
       if (current())
-        setCheck({ deviceId: device.id, status: "failed", message: "Allow Arena Studio to use the USB device, then check again." });
+        setCheck({ deviceId: device.id, status: "failed", message: "Allow Duonamic Arena Studio to use the USB device, then check again." });
       return;
     }
     let port: UsbPort | null = null;
@@ -228,7 +228,7 @@ export default function UsbFlashScreen() {
   const lastProgress = useRef("");
   const flash = async (device: UsbSerialDevice, expected: FlashTarget, ver: string, allowUnidentified: boolean) => {
     if (!device.hasPermission && !(await requestUsbPermission(device).catch(() => false))) {
-      showAlert("USB access needed", "Allow Arena Studio to use the USB device, then try again.");
+      showAlert("USB access needed", "Allow Duonamic Arena Studio to use the USB device, then try again.");
       return;
     }
     // The firmware for what the hardware turns out to be: the chosen version if it's what the owner was shown, else
@@ -326,7 +326,7 @@ export default function UsbFlashScreen() {
             <StateView
               icon="cloud-download"
               title="Update the app to flash over USB"
-              message="This version of Arena Studio can't use USB devices yet. Install the latest version, then try again."
+              message="This version of Duonamic Arena Studio can't use USB devices yet. Install the latest version, then try again."
             />
           ) : (
             <StateView

@@ -125,7 +125,7 @@ export default function SettingsScreen() {
 
       {version ? (
         <AppText variant="caption" tone="faint" align="center" style={s.version}>
-          Arena Studio · version {version}
+          Duonamic Arena Studio · version {version}
         </AppText>
       ) : null}
     </Screen>

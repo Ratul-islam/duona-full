@@ -270,7 +270,7 @@ export function Logo({ width = 180 }: { width?: number }) {
       source={scheme === "dark" ? require("../../../assets/images/logo-dark.png") : require("../../../assets/images/logo-light.png")}
       style={{ width, height: width * (143 / 260) }}
       resizeMode="contain"
-      accessibilityLabel="Arena Studio"
+      accessibilityLabel="Duonamic Arena Studio"
     />
   );
 }

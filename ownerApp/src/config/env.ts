@@ -1,7 +1,7 @@
 export const ENV = {
   API_BASE_URL: process.env.EXPO_PUBLIC_API_BASE_URL,
   // Shown next to the device name in the account's "signed-in devices" list.
-  APP_LABEL: "Arena Studio",
+  APP_LABEL: "Duonamic Arena Studio",
   // The *Web* OAuth client ID. Google puts it in the ID token's audience, and the backend
   // only accepts tokens whose audience is listed in its GOOGLE_CLIENT_IDS.
   GOOGLE_WEB_CLIENT_ID:
