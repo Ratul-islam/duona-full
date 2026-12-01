@@ -13,7 +13,7 @@
         "NSCameraUsageDescription": "Allow this app to access your camera to scan the device QR code.",
         "ITSAppUsesNonExemptEncryption": false
       },
-      "bundleIdentifier": "com.duonamicarena.app",
+      "bundleIdentifier": "com.duonamic.arena",
       "icon": {
         "light": "./assets/images/app-icon/icon-light.png",
         "dark": "./assets/images/app-icon/icon-dark.png",
@@ -32,7 +32,7 @@
         "backgroundColor": "#FFFFFF"
       },
       "predictiveBackGestureEnabled": false,
-      "package": "com.duonamicarena.app"
+      "package": "com.duonamic.arena"
     },
     "web": {
       "output": "static",

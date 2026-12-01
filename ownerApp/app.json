@@ -18,7 +18,7 @@
         "ITSAppUsesNonExemptEncryption": false,
         "NSBluetoothAlwaysUsageDescription": "Allow Duonamic Arena Studio to connect to your arena."
       },
-      "bundleIdentifier": "com.duonamicarena.owner",
+      "bundleIdentifier": "com.duonamic.arenastudio",
       "icon": {
         "light": "./assets/images/app-icon/icon-light.png",
         "dark": "./assets/images/app-icon/icon-dark.png",
@@ -42,7 +42,7 @@
       },
       "edgeToEdgeEnabled": true,
       "predictiveBackGestureEnabled": false,
-      "package": "com.duonamicarena.owner"
+      "package": "com.duonamic.arenastudio"
     },
     "web": {
       "output": "static",
