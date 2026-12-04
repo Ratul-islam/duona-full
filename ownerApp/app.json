@@ -54,9 +54,9 @@
         {
           "android": {
             "usesCleartextTraffic": true,
-            "compileSdkVersion": 35,
-            "targetSdkVersion": 35,
-            "buildToolsVersion": "35.0.0"
+            "compileSdkVersion": 36,
+            "targetSdkVersion": 36,
+            "buildToolsVersion": "36.0.0"
           }
         }
       ],
@@ -81,7 +81,12 @@
           "cameraPermission": "Allow this app to access your camera to scan the device QR code."
         }
       ],
-      "@react-native-google-signin/google-signin",
+      [
+        "@react-native-google-signin/google-signin",
+        {
+          "iosUrlScheme": "com.googleusercontent.apps.856466533690-qc2hu32aq3vge8m3uav0rinpm94qpg8n"
+        }
+      ],
       [
         "react-native-ble-plx",
         {

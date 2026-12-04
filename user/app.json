@@ -72,7 +72,12 @@
       "expo-image",
       "expo-status-bar",
       "expo-web-browser",
-      "@react-native-google-signin/google-signin",
+      [
+        "@react-native-google-signin/google-signin",
+        {
+          "iosUrlScheme": "com.googleusercontent.apps.856466533690-f6bkllefq7fh9e43t42l2akpcgdqlaam"
+        }
+      ],
       [
         "./plugins/withNightAppIcon",
         {

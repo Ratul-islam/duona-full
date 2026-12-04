@@ -7,8 +7,10 @@ export const ENV = {
   GOOGLE_WEB_CLIENT_ID:
     process.env.EXPO_PUBLIC_GOOGLE_WEB_CLIENT_ID ??
     "856466533690-7v0c4j17ujm0qnk3aj10u8i839irof35.apps.googleusercontent.com",
-  // Only needed for iOS builds.
-  GOOGLE_IOS_CLIENT_ID: process.env.EXPO_PUBLIC_GOOGLE_IOS_CLIENT_ID,
+  // The iOS OAuth client for this app's bundle ID. iOS builds only; its reversed form is the
+  // iosUrlScheme in app.json, so change both together.
+  GOOGLE_IOS_CLIENT_ID:
+    process.env.EXPO_PUBLIC_GOOGLE_IOS_CLIENT_ID ?? "856466533690-f6bkllefq7fh9e43t42l2akpcgdqlaam.apps.googleusercontent.com",
   // The Privacy Policy and Terms & Conditions (one page), opened from the "Privacy & Terms" button and the
   // sign-in screens. Served by the backend.
   LEGAL_URL: process.env.EXPO_PUBLIC_LEGAL_URL || "https://duonamicarena.com/legal",

@@ -52,3 +52,9 @@ yarn-error.*
 .DS_Store
 Thumbs.db
 .idea/
+
+# Store listing images and release notes (kept local, not in git)
+store-assets/
+
+# Build output of local native modules
+ownerApp/modules/*/android/build/
