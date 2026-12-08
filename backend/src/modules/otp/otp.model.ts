@@ -4,7 +4,7 @@ import mongoose, { Types } from 'mongoose'
 // limit survives code expiry; MongoDB purges it at `expiresAt`, the end of the 24h window.
 export interface IOTP {
   userId: Types.ObjectId
-  type: 'EMAIL_VERIFICATION' | 'PASSWORD_RESET' | 'TWO_FA'
+  type: 'EMAIL_VERIFICATION' | 'PASSWORD_RESET' | 'TWO_FA' | 'ACCOUNT_DELETION'
   // HMAC of the current code; null once it's been used, burned or discarded.
   codeHash: string | null
   codeExpiresAt: Date
@@ -19,7 +19,7 @@ export interface IOTP {
 const otpSchema = new mongoose.Schema<IOTP>({
   // An owner or a player id (separate collections), so no `ref`.
   userId: { type: mongoose.Schema.Types.ObjectId, required: true },
-  type: { type: String, enum: ['EMAIL_VERIFICATION', 'PASSWORD_RESET', 'TWO_FA'], required: true },
+  type: { type: String, enum: ['EMAIL_VERIFICATION', 'PASSWORD_RESET', 'TWO_FA', 'ACCOUNT_DELETION'], required: true },
   codeHash: { type: String, default: null },
   codeExpiresAt: { type: Date, required: true },
   attempts: { type: Number, default: 0 },

@@ -2082,3 +2082,81 @@ describe("routes and their arena's layout", () => {
     assert.equal(JSON.stringify(saved.body).includes("anchors"), false);
   });
 });
+
+describe("deleting an account", () => {
+  const emailOf = async (token: string) => String((await call("GET", "/auth/me", { token })).body.data.email);
+
+  test("a player confirms with their password; their routes, games and favourites go, and so does the account", async () => {
+    const owner = await account("owner");
+    const player = await account("user");
+    const fan = await account("user");
+    const mac = await boardWithHoles(owner);
+    const mine = await createRoute(player, mac, true, "Mine");
+    const theirs = await createRoute(fan, mac, true, "Theirs");
+    await call("POST", "/path/saved", { token: player, body: { pathId: theirs } });
+    await call("POST", "/path/saved", { token: fan, body: { pathId: mine } });
+    await call("POST", "/session/start", { token: player, body: { deviceId: mac } });
+    const email = await emailOf(player);
+
+    const wrong = await call("POST", "/auth/me/delete", { token: player, body: { password: "not-it" } });
+    assert.equal(wrong.status, 400);
+    assert.equal(wrong.body.code, "INVALID_PASSWORD");
+
+    published.length = 0;
+    const done = await call("POST", "/auth/me/delete", { token: player, body: { password: "correct-horse-1" } });
+    assert.equal(done.status, 200, JSON.stringify(done.body));
+    // Their game on the arena ended.
+    assert.ok(commandsTo(mac).includes("end_game"));
+
+    assert.equal((await call("GET", "/auth/me", { token: player })).status, 401);
+    assert.equal((await call("POST", "/auth/user/login", { body: { email, password: "correct-horse-1" } })).status >= 400, true);
+
+    const { Path } = await import("../src/modules/path/path.model.js");
+    const { Session } = await import("../src/modules/session/sessions.model.js");
+    const { SavedPath } = await import("../src/modules/path/savedPath.model.js");
+    assert.equal(await Path.exists({ _id: mine }), null);
+    assert.equal((await Path.findById(theirs).lean<any>()).savesCount, 0);
+    assert.equal(await SavedPath.countDocuments({ pathId: theirs }), 0);
+    assert.equal(await Session.countDocuments({ deviceId: (await ownersBoards(owner))[0]._id, isActive: true }), 0);
+    // The fan keeps their saved copy of the deleted player's route.
+    const fanSaved = await call("GET", "/path/saved", { token: fan });
+    assert.equal(fanSaved.status, 200);
+    // The arena is free again.
+    assert.equal((await call("POST", "/session/start", { token: fan, body: { deviceId: mac } })).status, 200);
+  });
+
+  test("an account without a password confirms with an emailed code", async () => {
+    const player = await account("user");
+    const { UserModel } = await import("../src/modules/user/user.model.js");
+    const email = await emailOf(player);
+    // As a Google account: no password.
+    await UserModel.updateOne({ email }, { $unset: { password: 1 } });
+
+    assert.equal((await call("POST", "/auth/me/delete", { token: player, body: {} })).body.code, "OTP_REQUIRED");
+    assert.equal((await call("POST", "/auth/me/delete/code", { token: player })).status, 200);
+    assert.equal((await call("POST", "/auth/me/delete", { token: player, body: { code: "000000" } })).status, 400);
+    const ok = await call("POST", "/auth/me/delete", { token: player, body: { code: lastCode(email) } });
+    assert.equal(ok.status, 200, JSON.stringify(ok.body));
+    assert.equal(await UserModel.exists({ email }), null);
+  });
+
+  test("an owner's arenas are released (as Remove arena) when they delete their account", async () => {
+    const owner = await account("owner");
+    const player = await account("user");
+    const mac = await boardWithHoles(owner);
+    await call("POST", "/session/start", { token: player, body: { deviceId: mac } });
+
+    published.length = 0;
+    const done = await call("POST", "/auth/me/delete", { token: owner, body: { password: "correct-horse-1" } });
+    assert.equal(done.status, 200, JSON.stringify(done.body));
+    assert.ok(commandsTo(mac).includes("unclaimed"));
+
+    const { Device } = await import("../src/modules/device/devices.model.js");
+    const { Module } = await import("../src/modules/module/module.model.js");
+    const { Session } = await import("../src/modules/session/sessions.model.js");
+    assert.equal(await Device.exists({ macAddress: mac }), null);
+    assert.equal(await Module.countDocuments({ hardwareId: `${mac}-M1` }), 0);
+    assert.equal(await Session.exists({ isActive: true, userId: await ownerIdOf(player) }), null);
+    assert.equal((await call("GET", "/auth/me", { token: owner })).status, 401);
+  });
+});

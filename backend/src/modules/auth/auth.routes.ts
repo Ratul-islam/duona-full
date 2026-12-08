@@ -11,6 +11,7 @@ import {
   type RegisterRoute,
   type ResendOtpRoute,
   type SessionRoute,
+  type DeleteAccountRoute,
   type UpdateProfileRoute,
 } from './auth.controller.js'
 import { ROLES } from './auth.types.js'
@@ -177,6 +178,25 @@ export default async function authRoutes(app: FastifyInstance) {
       config: rateLimit(10, '15 minutes'),
     },
     auth.changePassword
+  )
+
+  // Deleting the account (owner or player): confirmed by its password, or an emailed code for accounts without one.
+  app.post('/me/delete/code', { onRequest: signedIn, config: rateLimit(5, '10 minutes') }, auth.sendDeletionCode)
+
+  app.post<DeleteAccountRoute>(
+    '/me/delete',
+    {
+      onRequest: signedIn,
+      schema: {
+        body: {
+          type: 'object',
+          additionalProperties: false,
+          properties: { password: { type: 'string', maxLength: 128 }, code },
+        },
+      },
+      config: rateLimit(10, '15 minutes'),
+    },
+    auth.deleteAccount
   )
 
   app.get('/sessions', { onRequest: signedIn }, auth.sessions)

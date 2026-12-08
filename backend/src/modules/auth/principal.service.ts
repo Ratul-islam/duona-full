@@ -62,6 +62,11 @@ export async function findAuthState(role: Role, id: string) {
   return doc ? { tokenVersion: doc.tokenVersion ?? 0, isActive: doc.isActive } : null;
 }
 
+/** Removes the account record itself (its data is removed first: accountDeletion.service.ts). */
+export async function deletePrincipal(role: Role, id: Types.ObjectId | string) {
+  await modelFor(role).deleteOne({ _id: id });
+}
+
 export async function createPrincipal(role: Role, fields: Partial<Principal>) {
   return modelFor(role).create(fields);
 }

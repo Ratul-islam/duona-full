@@ -115,6 +115,7 @@ export function AccountSettings({ palette: override }: { palette?: AccountPalett
       <PasswordForm user={user} s={s} palette={palette} />
       <DevicesSection s={s} palette={palette} />
       <SignOutSection s={s} />
+      <DeleteAccountSection user={user} s={s} palette={palette} />
     </View>
   );
 }
@@ -508,6 +509,152 @@ function SignOutSection({ s }: { s: Styles }) {
       </Pressable>
       <Pressable onPress={everywhere} style={s.dangerButton}>
         <Text style={s.dangerButtonText}>Sign out of all devices</Text>
+      </Pressable>
+    </View>
+  );
+}
+
+/**
+ * Deleting the account for good: what goes, then the password (or an emailed code, for Google accounts), then one
+ * last "are you sure". Signs out afterwards.
+ */
+function DeleteAccountSection({ user, s, palette }: { user: AuthUser } & SectionProps) {
+  const logout = useAuthStore((st) => st.logout);
+  const hasPassword = user.authProviders.includes("password");
+  const [open, setOpen] = useState(false);
+  const [useCode, setUseCode] = useState(!hasPassword);
+  const [password, setPassword] = useState("");
+  const [code, setCode] = useState("");
+  const [codeSent, setCodeSent] = useState(false);
+  const [sending, setSending] = useState(false);
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const [info, setInfo] = useState<string | null>(null);
+
+  const sendCode = async () => {
+    setSending(true);
+    setError(null);
+    setInfo(null);
+    try {
+      setInfo(await accountService.sendDeletionCode());
+      setCodeSent(true);
+    } catch (e) {
+      setError(getErrorMessage(e));
+    } finally {
+      setSending(false);
+    }
+  };
+
+  const remove = async () => {
+    setBusy(true);
+    setError(null);
+    try {
+      await accountService.deleteAccount(useCode ? { code: code.trim() } : { password });
+      await logout();
+      showAlert("Account deleted", "Your account, routes and game history have been deleted.");
+    } catch (e) {
+      setError(getErrorMessage(e));
+      setBusy(false);
+    }
+  };
+
+  const confirm = () =>
+    showAlert("Delete your account?", "This can't be undone.", [
+      { text: "Cancel", style: "cancel" },
+      { text: "Delete account", style: "destructive", onPress: remove },
+    ]);
+
+  const close = () => {
+    setOpen(false);
+    setPassword("");
+    setCode("");
+    setError(null);
+    setInfo(null);
+  };
+
+  if (!open) {
+    return (
+      <View style={s.card}>
+        <Pressable onPress={() => setOpen(true)} style={s.dangerButton} accessibilityRole="button">
+          <Text style={s.dangerButtonText}>Delete account</Text>
+        </Pressable>
+      </View>
+    );
+  }
+
+  const ready = useCode ? codeSent && code.trim().length === 6 : password.length > 0;
+  return (
+    <View style={[s.card, { borderColor: palette.danger }]}>
+      <Text style={[s.sectionTitle, { color: palette.danger }]}>Delete account</Text>
+      <Text style={s.muted}>
+        Deleting your account can&apos;t be undone. Your routes, game history, ratings and favourites are deleted, and any
+        game you&apos;re playing ends. Players who saved your routes keep their copies.
+      </Text>
+
+      {useCode ? (
+        <>
+          <Text style={s.hint}>
+            {hasPassword ? "We'll email you a code to confirm it's you." : "You sign in with Google, so we'll email you a code to confirm it's you."}
+          </Text>
+          {codeSent ? (
+            <Field
+              s={s}
+              palette={palette}
+              label="Code from the email"
+              value={code}
+              onChangeText={(t) => {
+                setCode(t);
+                setError(null);
+              }}
+              numeric
+              autoComplete="one-time-code"
+            />
+          ) : null}
+          <Pressable onPress={sendCode} disabled={sending} style={s.secondaryButton}>
+            {sending ? <ActivityIndicator color={palette.text} /> : <Text style={s.secondaryButtonText}>{codeSent ? "Send a new code" : "Email me a code"}</Text>}
+          </Pressable>
+        </>
+      ) : (
+        <Field
+          s={s}
+          palette={palette}
+          label="Your password"
+          value={password}
+          onChangeText={(t) => {
+            setPassword(t);
+            setError(null);
+          }}
+          secure
+          autoComplete="password"
+        />
+      )}
+      {hasPassword ? (
+        <Pressable
+          onPress={() => {
+            setUseCode((v) => !v);
+            setError(null);
+            setInfo(null);
+          }}
+          hitSlop={8}
+          style={{ marginBottom: 12 }}
+        >
+          <Text style={[s.hint, { color: palette.accentText, marginBottom: 0 }]}>
+            {useCode ? "Use my password instead" : "Forgot your password? Use an emailed code"}
+          </Text>
+        </Pressable>
+      ) : null}
+
+      <Feedback s={s} error={error} info={info} />
+      <Pressable
+        onPress={confirm}
+        disabled={!ready || busy}
+        accessibilityRole="button"
+        style={({ pressed }) => [s.button, { backgroundColor: palette.danger }, (!ready || busy) && s.buttonDisabled, pressed && { opacity: 0.85 }]}
+      >
+        {busy ? <ActivityIndicator color="#FFFFFF" /> : <Text style={[s.buttonText, { color: "#FFFFFF" }]}>Delete my account</Text>}
+      </Pressable>
+      <Pressable onPress={close} disabled={busy} style={[s.dangerButton, { marginTop: 4 }]}>
+        <Text style={[s.secondaryButtonText, { color: palette.muted }]}>Cancel</Text>
       </Pressable>
     </View>
   );

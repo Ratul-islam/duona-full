@@ -36,6 +36,18 @@ export const accountService = {
     return data.message;
   },
 
+  /** Emails a code that confirms deleting the account (for accounts without a password, or who forgot it). */
+  sendDeletionCode: async () => {
+    const { data } = await api.post<ApiResponse<null>>(ENDPOINTS.AUTH.DELETE_ACCOUNT_CODE);
+    return data.message;
+  },
+
+  /** Deletes the signed-in account for good, confirmed by its password or an emailed code. */
+  deleteAccount: async (body: { password?: string; code?: string }) => {
+    const { data } = await api.post<ApiResponse<null>>(ENDPOINTS.AUTH.DELETE_ACCOUNT, body);
+    return data.message;
+  },
+
   listSessions: async () => {
     const { data } = await api.get<ApiResponse<{ sessions: SignedInSession[] }>>(ENDPOINTS.AUTH.SESSIONS);
     return data.data.sessions;

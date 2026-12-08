@@ -8,6 +8,8 @@ export const ENDPOINTS = {
     ME: "/auth/me",
     PASSWORD: "/auth/password",
     PASSWORD_CODE: "/auth/password/code",
+    DELETE_ACCOUNT: "/auth/me/delete",
+    DELETE_ACCOUNT_CODE: "/auth/me/delete/code",
     SESSIONS: "/auth/sessions",
     EXISTS:"/auth/user/exists",
     REGISTER: "/auth/user/register",

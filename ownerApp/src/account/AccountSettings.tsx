@@ -82,6 +82,9 @@ export function AccountSettings() {
       <Section title="Session">
         <SignOutRows />
       </Section>
+      <Section title="Delete account">
+        <DeleteAccountCard user={user} />
+      </Section>
     </View>
   );
 }
@@ -466,6 +469,143 @@ function SignOutRows() {
         <Ionicons name="chevron-forward" size={18} color={colors.textFaint} />
       </Pressable>
     </View>
+  );
+}
+
+/**
+ * Deleting the account for good: what goes, then the password (or an emailed code, for Google accounts), then one
+ * last "are you sure". Signs out afterwards.
+ */
+function DeleteAccountCard({ user }: { user: AuthUser }) {
+  const { colors } = useTheme();
+  const logout = useAuthStore((st) => st.logout);
+  const hasPassword = user.authProviders.includes("password");
+  const [open, setOpen] = useState(false);
+  const [useCode, setUseCode] = useState(!hasPassword);
+  const [password, setPassword] = useState("");
+  const [code, setCode] = useState("");
+  const [codeSent, setCodeSent] = useState(false);
+  const [sending, setSending] = useState(false);
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const [info, setInfo] = useState<string | null>(null);
+
+  const sendCode = async () => {
+    setSending(true);
+    setError(null);
+    setInfo(null);
+    try {
+      setInfo(await accountService.sendDeletionCode());
+      setCodeSent(true);
+    } catch (e) {
+      setError(getErrorMessage(e));
+    } finally {
+      setSending(false);
+    }
+  };
+
+  const remove = async () => {
+    setBusy(true);
+    setError(null);
+    try {
+      await accountService.deleteAccount(useCode ? { code: code.trim() } : { password });
+      await logout();
+      showAlert("Account deleted", "Your account and your arenas' setup have been deleted.");
+    } catch (e) {
+      setError(getErrorMessage(e));
+      setBusy(false);
+    }
+  };
+
+  const confirm = () =>
+    showAlert("Delete your account?", "This can't be undone.", [
+      { text: "Cancel", style: "cancel" },
+      { text: "Delete account", style: "destructive", onPress: remove },
+    ]);
+
+  if (!open) {
+    return (
+      <Pressable
+        onPress={() => setOpen(true)}
+        accessibilityRole="button"
+        style={({ pressed }) => [s.dangerRow, { backgroundColor: pressed ? colors.dangerSoft : colors.surface, borderColor: colors.border }]}
+      >
+        <View style={[s.dangerIcon, { backgroundColor: colors.dangerSoft }]}>
+          <Ionicons name="trash" size={20} color={colors.danger} />
+        </View>
+        <View style={s.flex}>
+          <AppText variant="bodyStrong" tone="danger">
+            Delete account
+          </AppText>
+          <AppText variant="caption" tone="muted">
+            Removes your account and your arenas for good
+          </AppText>
+        </View>
+        <Ionicons name="chevron-forward" size={18} color={colors.textFaint} />
+      </Pressable>
+    );
+  }
+
+  const ready = useCode ? codeSent && code.trim().length === 6 : password.length > 0;
+  return (
+    <Card>
+      <View style={s.group}>
+        <AppText variant="bodyStrong">Deleting your account can&apos;t be undone.</AppText>
+        <AppText tone="muted">
+          Every arena on your account is removed, as with Remove arena: any game on it ends, and its peg boards and hole
+          maps are deleted. Your coaches lose access. The arenas themselves can be set up again by anyone. Routes players
+          made stay with them.
+        </AppText>
+
+        {useCode ? (
+          <>
+            <AppText variant="caption" tone="muted">
+              {hasPassword ? "We'll email you a code to confirm it's you." : "You sign in with Google, so we'll email you a code to confirm it's you."}
+            </AppText>
+            {codeSent ? (
+              <TextField
+                label="Code from the email"
+                icon="mail"
+                value={code}
+                onChangeText={(t) => {
+                  setCode(t);
+                  setError(null);
+                }}
+                keyboardType="number-pad"
+                autoComplete="one-time-code"
+                maxLength={6}
+              />
+            ) : null}
+            <Button title={codeSent ? "Send a new code" : "Email me a code"} variant="secondary" icon="mail" loading={sending} onPress={sendCode} />
+          </>
+        ) : (
+          <TextField
+            label="Your password"
+            icon="key"
+            value={password}
+            onChangeText={(t) => {
+              setPassword(t);
+              setError(null);
+            }}
+            secureTextEntry
+            autoComplete="password"
+            maxLength={128}
+          />
+        )}
+        {hasPassword ? (
+          <Pressable onPress={() => { setUseCode((v) => !v); setError(null); setInfo(null); }} hitSlop={8} accessibilityRole="button">
+            <AppText variant="caption" tone="accent">
+              {useCode ? "Use my password instead" : "Forgot your password? Use an emailed code"}
+            </AppText>
+          </Pressable>
+        ) : null}
+
+        {error ? <Banner tone="danger" message={error} /> : info ? <Banner tone="success" message={info} /> : null}
+
+        <Button title="Delete my account" variant="danger" icon="trash" loading={busy} disabled={!ready} onPress={confirm} />
+        <Button title="Cancel" variant="ghost" onPress={() => { setOpen(false); setPassword(""); setCode(""); setError(null); setInfo(null); }} disabled={busy} />
+      </View>
+    </Card>
   );
 }
 

@@ -1,6 +1,7 @@
 import type { FastifyInstance, FastifyReply, FastifyRequest } from "fastify";
 import { sendError, sendSuccess } from "../../utils/responses.js";
 import * as authService from "./auth.service.js";
+import { deleteAccount, sendDeletionCode, type DeleteAccountInput } from "./accountDeletion.service.js";
 import type { Role } from "./auth.types.js";
 import { clientInfo } from "./token.service.js";
 
@@ -20,6 +21,7 @@ export type RefreshRoute = { Body: { refreshToken: string } };
 export type UpdateProfileRoute = { Body: authService.ProfileInput };
 export type ChangePasswordRoute = { Body: authService.ChangePasswordInput };
 export type SessionRoute = { Params: { id: string } };
+export type DeleteAccountRoute = { Body: DeleteAccountInput };
 
 // Errors are thrown as AppError and formatted by the global error handler.
 export function createAuthController(app: FastifyInstance) {
@@ -121,6 +123,16 @@ export function createAuthController(app: FastifyInstance) {
     async changePassword(request: FastifyRequest<ChangePasswordRoute>, reply: FastifyReply) {
       await authService.changePassword(context(request), request.user, request.body);
       return sendSuccess(reply, { message: "Password updated. Your other devices have been signed out." });
+    },
+
+    async sendDeletionCode(request: FastifyRequest, reply: FastifyReply) {
+      const { email } = await sendDeletionCode(context(request), request.user.role, request.user.id);
+      return sendSuccess(reply, { message: `We've emailed a code to ${email}.` });
+    },
+
+    async deleteAccount(request: FastifyRequest<DeleteAccountRoute>, reply: FastifyReply) {
+      await deleteAccount(context(request), request.user, request.body ?? {});
+      return sendSuccess(reply, { message: "Your account has been deleted." });
     },
 
     async sessions(request: FastifyRequest, reply: FastifyReply) {

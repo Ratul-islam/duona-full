@@ -113,7 +113,7 @@ export const LEGAL_HTML = `<!doctype html>
     <div class="note">
       <strong>The short version.</strong> We collect what we need to run your account, your games and the arenas.
       We don't sell your information, we don't show ads, and we don't use tracking or analytics tools.
-      You can ask us to delete your account at any time.
+      You can delete your account in the app at any time.
     </div>
 
     <nav class="toc" aria-label="Privacy Policy contents">
@@ -260,10 +260,20 @@ export const LEGAL_HTML = `<!doctype html>
 
     <h3 id="p-delete">9. Deleting your account</h3>
     <p>
-      Email <a href="mailto:${CONTACT}?subject=Delete%20my%20account">${CONTACT}</a> from the email address on your
-      account with the subject "Delete my account". We delete your account, profile, routes, ratings and favourites,
-      and delete or anonymise your games, within 30 days. Arena owners can also remove an arena from their account
-      in Arena Studio at any time, which deletes its peg boards and layouts.
+      You can delete your account yourself, in the app: in Arena, open your account and choose <strong>Delete
+      account</strong>; in Arena Studio, go to Settings, then Account, then <strong>Delete account</strong>. You confirm
+      with your password, or with a code we email you if you sign in with Google.
+    </p>
+    <p>
+      Deleting a player account immediately deletes your account, profile, routes, games, ratings and favourites, and
+      ends any game you're playing. Other players who saved one of your routes keep their own copy of it. Deleting an
+      owner account immediately removes every arena from it (as Remove arena does), which deletes their peg boards
+      and layouts and ends your coaches' access. It can't be undone.
+    </p>
+    <p>
+      If you can't sign in, email <a href="mailto:${CONTACT}?subject=Delete%20my%20account">${CONTACT}</a> from the
+      email address on your account with the subject "Delete my account", and we'll delete it within 30 days. Arena
+      owners can also remove a single arena from their account in Arena Studio at any time.
     </p>
 
     <h3 id="p-children">10. Children</h3>
